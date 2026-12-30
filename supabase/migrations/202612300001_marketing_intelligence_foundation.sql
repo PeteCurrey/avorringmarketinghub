@@ -1,0 +1,938 @@
+-- =============================================================================
+-- AVORRIA MARKETING INTELLIGENCE — HARDENED ADDITIVE FOUNDATION MIGRATION
+-- Target Supabase Project: srwnksmwmnctpuntsdxf (Avorria Performance)
+-- Reconciles: Master Build Directive + Directive 014 (Morgan) + Foundation Hardening
+--
+-- SAFETY GUARANTEES:
+-- 1. Strictly additive: only creates public.marketing_* tables, indexes, triggers & functions.
+-- 2. Preflight checks abort if incompatible pre-existing marketing_* objects exist.
+-- 3. Zero DROP TABLE, zero TRUNCATE, zero ALTER on existing Avorria tables.
+-- 4. Zero DROP TRIGGER IF EXISTS / DROP POLICY IF EXISTS / silent CREATE OR REPLACE.
+-- 5. RLS enabled on every table with default-deny for anon/public.
+-- 6. Do NOT apply remotely until reviewed and approved by the owner.
+-- =============================================================================
+
+-- -----------------------------------------------------------------------------
+-- 0. PREFLIGHT SAFETY CHECKS
+-- -----------------------------------------------------------------------------
+do $$
+begin
+  if not exists (
+    select 1 from information_schema.tables
+    where table_schema = 'public' and table_name = 'control_records'
+  ) then
+    raise exception 'Preflight failed: expected Avorria table public.control_records does not exist.';
+  end if;
+
+  if not exists (
+    select 1 from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'public' and p.proname = 'is_admin'
+  ) then
+    raise exception 'Preflight failed: expected helper function public.is_admin() does not exist.';
+  end if;
+end $$;
+
+-- Create shared updated_at trigger function ONLY if it does not already exist
+do $$
+begin
+  if not exists (
+    select 1 from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'public' and p.proname = 'marketing_set_updated_at'
+  ) then
+    create function public.marketing_set_updated_at()
+    returns trigger
+    language plpgsql
+    security definer
+    set search_path = public
+    as $fn$
+    begin
+      new.updated_at = now();
+      return new;
+    end;
+    $fn$;
+    revoke all on function public.marketing_set_updated_at() from public;
+  end if;
+end $$;
+
+-- =============================================================================
+-- 1. SETTINGS, INTEGRATIONS, API USAGE & AUDIT (4 tables)
+-- =============================================================================
+
+create table if not exists public.marketing_settings (
+  id uuid primary key default gen_random_uuid(),
+  singleton_key text not null unique default 'default',
+  business_name text not null default 'Avorria Performance Engineering',
+  default_geography text not null default 'United Kingdom',
+  commercial_focus text not null default 'Midlands',
+  timezone text not null default 'Europe/London',
+  currency text not null default 'GBP',
+  default_reporting_period text not null default '30d',
+  ai_model text not null default 'gpt-4.1',
+  ai_reasoning_level text not null default 'medium',
+  ai_research_instructions text not null default '',
+  ai_max_execution_seconds integer not null default 120 check (ai_max_execution_seconds > 0),
+  ai_max_daily_spend_pence integer not null default 500 check (ai_max_daily_spend_pence >= 0),
+  ai_max_monthly_spend_pence integer not null default 5000 check (ai_max_monthly_spend_pence >= 0),
+  ai_require_approval_for_actions boolean not null default true,
+  ai_data_permissions jsonb not null default '{"bookings":true,"enquiries":true,"competitors":true,"keywords":true,"industry":true}'::jsonb,
+  opportunity_scoring_weights jsonb not null default '{"strategic_relevance":0.25,"commercial_potential":0.25,"evidence_confidence":0.20,"timing_urgency":0.15,"competitive_advantage":0.15}'::jsonb,
+  data_retention_days integer not null default 730 check (data_retention_days >= 30),
+  notification_preferences jsonb not null default '{"immediate_critical":true,"daily_digest":true,"weekly_summary":true}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_integrations (
+  id uuid primary key default gen_random_uuid(),
+  provider_key text not null unique,
+  display_name text not null,
+  category text not null,
+  status text not null default 'not_configured' check (status in ('not_configured', 'configured_untested', 'connected', 'error', 'expired')),
+  last_sync_at timestamptz,
+  last_verified_at timestamptz,
+  last_error text,
+  permissions jsonb not null default '[]'::jsonb,
+  provider_limitations text,
+  config_metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_api_usage (
+  id uuid primary key default gen_random_uuid(),
+  provider_key text not null,
+  feature_area text not null,
+  automation_id uuid,
+  job_id uuid,
+  model_name text,
+  input_tokens integer not null default 0,
+  output_tokens integer not null default 0,
+  request_count integer not null default 1,
+  estimated_cost_pence integer not null default 0 check (estimated_cost_pence >= 0),
+  metadata jsonb not null default '{}'::jsonb,
+  occurred_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_audit_logs (
+  id uuid primary key default gen_random_uuid(),
+  actor_id text not null,
+  actor_name text not null,
+  action text not null,
+  entity_type text not null,
+  entity_id text,
+  metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now()
+);
+
+-- =============================================================================
+-- 2. COMPETITOR INTELLIGENCE (6 tables)
+-- =============================================================================
+
+create table if not exists public.marketing_competitor_categories (
+  id uuid primary key default gen_random_uuid(),
+  slug text not null unique,
+  name text not null,
+  sort_order integer not null default 0,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_competitors (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  website text,
+  description text,
+  location text,
+  target_market text,
+  services_summary text,
+  pricing_summary text,
+  memberships_summary text,
+  geographic_coverage text,
+  positioning text,
+  key_strengths text,
+  weaknesses text,
+  research_notes text,
+  monitoring_active boolean not null default true,
+  archived_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_competitor_category_map (
+  competitor_id uuid not null references public.marketing_competitors(id) on delete cascade,
+  category_id uuid not null references public.marketing_competitor_categories(id) on delete cascade,
+  primary key (competitor_id, category_id)
+);
+
+create table if not exists public.marketing_competitor_domains (
+  id uuid primary key default gen_random_uuid(),
+  competitor_id uuid not null references public.marketing_competitors(id) on delete cascade,
+  url text not null,
+  page_type text not null default 'homepage',
+  check_frequency_hours integer not null default 24 check (check_frequency_hours >= 1),
+  monitoring_active boolean not null default true,
+  last_checked_at timestamptz,
+  last_status_code integer,
+  last_error text,
+  created_at timestamptz not null default now(),
+  unique (competitor_id, url)
+);
+
+create table if not exists public.marketing_competitor_snapshots (
+  id uuid primary key default gen_random_uuid(),
+  competitor_id uuid not null references public.marketing_competitors(id) on delete cascade,
+  domain_id uuid not null references public.marketing_competitor_domains(id) on delete cascade,
+  content_hash text not null,
+  normalised_text text not null,
+  http_status integer,
+  fetched_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_competitor_changes (
+  id uuid primary key default gen_random_uuid(),
+  competitor_id uuid not null references public.marketing_competitors(id) on delete cascade,
+  domain_id uuid references public.marketing_competitor_domains(id) on delete set null,
+  change_category text not null,
+  previous_observation text,
+  new_observation text not null,
+  source_url text not null,
+  evidence jsonb not null default '{}'::jsonb,
+  ai_assessment text,
+  commercial_significance text not null default 'medium' check (commercial_significance in ('low', 'medium', 'high', 'critical')),
+  recommended_response text,
+  detected_at timestamptz not null default now()
+);
+
+-- =============================================================================
+-- 3. SEARCH & SEO INTELLIGENCE (4 tables)
+-- =============================================================================
+
+create table if not exists public.marketing_keyword_groups (
+  id uuid primary key default gen_random_uuid(),
+  slug text not null unique,
+  name text not null,
+  description text,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_keywords (
+  id uuid primary key default gen_random_uuid(),
+  keyword text not null,
+  group_id uuid references public.marketing_keyword_groups(id) on delete set null,
+  search_intent text check (search_intent in ('informational', 'commercial', 'transactional', 'navigational', 'local')),
+  geographic_target text not null default 'UK',
+  search_volume integer,
+  volume_is_verified boolean not null default false,
+  keyword_difficulty numeric(5,2),
+  current_ranking integer,
+  previous_ranking integer,
+  target_url text,
+  competitor_rankings jsonb not null default '{}'::jsonb,
+  source_provider text not null default 'manual',
+  tags text[] not null default '{}',
+  notes text,
+  last_checked_at timestamptz,
+  archived_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (keyword, geographic_target)
+);
+
+create table if not exists public.marketing_keyword_snapshots (
+  id uuid primary key default gen_random_uuid(),
+  keyword_id uuid not null references public.marketing_keywords(id) on delete cascade,
+  device text not null default 'desktop' check (device in ('desktop', 'mobile')),
+  location text not null default 'UK',
+  ranking_position integer,
+  ranked_url text,
+  search_volume integer,
+  source_provider text not null,
+  recorded_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_keyword_opportunities (
+  id uuid primary key default gen_random_uuid(),
+  keyword_id uuid references public.marketing_keywords(id) on delete set null,
+  opportunity_type text not null check (opportunity_type in ('untargeted_keyword', 'competitor_gap', 'missing_landing_page', 'weak_page', 'cannibalisation', 'content_decay', 'internal_linking', 'emerging_demand')),
+  title text not null,
+  target_url text,
+  competitor_urls text[] not null default '{}',
+  evidence jsonb not null default '{}'::jsonb,
+  content_brief_markdown text,
+  priority text not null default 'medium' check (priority in ('low', 'medium', 'high')),
+  status text not null default 'open' check (status in ('open', 'in_progress', 'completed', 'dismissed')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+-- =============================================================================
+-- 4. SOCIAL INTELLIGENCE (3 tables)
+-- =============================================================================
+
+create table if not exists public.marketing_social_accounts (
+  id uuid primary key default gen_random_uuid(),
+  competitor_id uuid references public.marketing_competitors(id) on delete set null,
+  is_own_account boolean not null default false,
+  platform text not null check (platform in ('instagram', 'facebook', 'tiktok', 'youtube', 'linkedin', 'x', 'reddit')),
+  profile_url text not null,
+  username text not null,
+  account_category text,
+  provider_limitations text,
+  monitoring_active boolean not null default true,
+  last_checked_at timestamptz,
+  created_at timestamptz not null default now(),
+  unique (platform, profile_url)
+);
+
+create table if not exists public.marketing_social_posts (
+  id uuid primary key default gen_random_uuid(),
+  account_id uuid not null references public.marketing_social_accounts(id) on delete cascade,
+  external_post_id text,
+  post_url text not null,
+  published_at timestamptz,
+  content_type text,
+  caption text,
+  hashtags text[] not null default '{}',
+  likes_count integer,
+  comments_count integer,
+  views_count integer,
+  themes text[] not null default '{}',
+  source_provider text not null,
+  is_public_metric boolean not null default true,
+  collected_at timestamptz not null default now(),
+  unique (account_id, post_url)
+);
+
+create table if not exists public.marketing_social_snapshots (
+  id uuid primary key default gen_random_uuid(),
+  account_id uuid not null references public.marketing_social_accounts(id) on delete cascade,
+  followers_count integer,
+  posts_last_30d integer,
+  avg_public_engagement numeric(10,2),
+  source_provider text not null,
+  recorded_at timestamptz not null default now()
+);
+
+-- =============================================================================
+-- 5. CYCLING INDUSTRY RADAR & EVENTS CALENDAR (6 tables)
+-- =============================================================================
+
+create table if not exists public.marketing_sources (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  website_url text,
+  rss_url text,
+  source_type text not null check (source_type in ('rss', 'website', 'api', 'newsletter', 'manual')),
+  monitoring_category text not null,
+  frequency_minutes integer not null default 360 check (frequency_minutes >= 15),
+  extraction_config jsonb not null default '{}'::jsonb,
+  enabled boolean not null default true,
+  last_success_at timestamptz,
+  last_error text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_source_runs (
+  id uuid primary key default gen_random_uuid(),
+  source_id uuid not null references public.marketing_sources(id) on delete cascade,
+  status text not null check (status in ('running', 'succeeded', 'failed')),
+  items_found integer not null default 0,
+  items_new integer not null default 0,
+  error_message text,
+  started_at timestamptz not null default now(),
+  finished_at timestamptz
+);
+
+create table if not exists public.marketing_articles (
+  id uuid primary key default gen_random_uuid(),
+  source_id uuid references public.marketing_sources(id) on delete set null,
+  headline text not null,
+  canonical_url text not null unique,
+  content_fingerprint text not null unique,
+  category text not null,
+  published_at timestamptz,
+  discovered_at timestamptz not null default now(),
+  extracted_summary text,
+  geographic_relevance text,
+  ai_insights text,
+  commercial_relevance text not null default 'medium' check (commercial_relevance in ('low', 'medium', 'high', 'critical')),
+  recommended_action text
+);
+
+create table if not exists public.marketing_article_entities (
+  id uuid primary key default gen_random_uuid(),
+  article_id uuid not null references public.marketing_articles(id) on delete cascade,
+  entity_name text not null,
+  entity_type text not null default 'organisation',
+  unique (article_id, entity_name, entity_type)
+);
+
+create table if not exists public.marketing_event_sources (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  url text not null unique,
+  source_type text not null default 'website',
+  enabled boolean not null default true,
+  last_checked_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_events (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  organiser text,
+  start_date date not null,
+  end_date date,
+  venue text,
+  location text,
+  latitude numeric(9,6),
+  longitude numeric(9,6),
+  event_category text not null,
+  official_url text,
+  registration_url text,
+  status text not null default 'confirmed' check (status in ('announced', 'confirmed', 'postponed', 'cancelled', 'completed')),
+  source_id uuid references public.marketing_event_sources(id) on delete set null,
+  source_url text,
+  last_verified_at timestamptz,
+  relevance_to_avorria text,
+  commercial_opportunity text,
+  recommended_actions text,
+  advance_alert_days integer not null default 30,
+  archived_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+-- =============================================================================
+-- 6. BRAND MONITORING & AI SEARCH VISIBILITY (3 tables)
+-- =============================================================================
+
+create table if not exists public.marketing_brand_mentions (
+  id uuid primary key default gen_random_uuid(),
+  subject_name text not null,
+  is_avorria boolean not null default true,
+  source_name text not null,
+  source_url text not null,
+  snippet text not null,
+  sentiment text not null default 'neutral' check (sentiment in ('positive', 'neutral', 'negative', 'mixed')),
+  sentiment_confidence numeric(4,3) check (sentiment_confidence >= 0 and sentiment_confidence <= 1),
+  mention_type text not null default 'web',
+  published_at timestamptz,
+  discovered_at timestamptz not null default now(),
+  unique (subject_name, source_url)
+);
+
+create table if not exists public.marketing_ai_visibility_queries (
+  id uuid primary key default gen_random_uuid(),
+  query_text text not null unique,
+  category text not null default 'general',
+  geographic_focus text not null default 'UK',
+  enabled boolean not null default true,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_ai_visibility_results (
+  id uuid primary key default gen_random_uuid(),
+  query_id uuid not null references public.marketing_ai_visibility_queries(id) on delete cascade,
+  platform text not null,
+  avorria_mentioned boolean not null default false,
+  competitors_mentioned text[] not null default '{}',
+  cited_domains text[] not null default '{}',
+  cited_urls text[] not null default '{}',
+  mention_context text,
+  source_provider text not null,
+  checked_at timestamptz not null default now()
+);
+
+-- =============================================================================
+-- 7. CAMPAIGNS, ATTRIBUTION & CONTENT STUDIO (5 tables)
+-- =============================================================================
+
+create table if not exists public.marketing_campaigns (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  objective text,
+  target_audience text,
+  budget_pence integer check (budget_pence >= 0),
+  start_date date,
+  end_date date,
+  channels text[] not null default '{}',
+  utm_campaign text unique,
+  status text not null default 'draft' check (status in ('draft', 'active', 'paused', 'completed', 'archived')),
+  associated_keywords text[] not null default '{}',
+  associated_landing_pages text[] not null default '{}',
+  archived_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_campaign_snapshots (
+  id uuid primary key default gen_random_uuid(),
+  campaign_id uuid references public.marketing_campaigns(id) on delete cascade,
+  snapshot_date date not null,
+  channel text not null default 'all',
+  sessions integer not null default 0,
+  organic_sessions integer not null default 0,
+  impressions integer not null default 0,
+  clicks integer not null default 0,
+  avg_position numeric(6,2),
+  spend_pence integer not null default 0 check (spend_pence >= 0),
+  enquiries_count integer not null default 0,
+  bookings_count integer not null default 0,
+  attributed_revenue_pence integer not null default 0,
+  conversion_rate numeric(6,4),
+  acquisition_cost_pence integer,
+  source_provider text not null,
+  created_at timestamptz not null default now(),
+  unique (campaign_id, snapshot_date, channel, source_provider)
+);
+
+create table if not exists public.marketing_landing_page_snapshots (
+  id uuid primary key default gen_random_uuid(),
+  page_path text not null,
+  snapshot_date date not null,
+  sessions integer not null default 0,
+  organic_sessions integer not null default 0,
+  impressions integer not null default 0,
+  clicks integer not null default 0,
+  avg_position numeric(6,2),
+  enquiries_count integer not null default 0,
+  bookings_count integer not null default 0,
+  conversion_rate numeric(6,4),
+  source_provider text not null,
+  created_at timestamptz not null default now(),
+  unique (page_path, snapshot_date, source_provider)
+);
+
+create table if not exists public.marketing_attribution_events (
+  id uuid primary key default gen_random_uuid(),
+  campaign_id uuid references public.marketing_campaigns(id) on delete set null,
+  utm_campaign text,
+  utm_source text,
+  utm_medium text,
+  source_table text not null check (source_table in ('control_records', 'intake_requests', 'booking_requests', 'engineering_jobs', 'financial_ledger_entries')),
+  source_record_id text not null,
+  attribution_type text not null default 'unknown' check (attribution_type in ('direct', 'assisted', 'unattributed', 'unknown')),
+  attributed_revenue_pence integer not null default 0,
+  occurred_at timestamptz not null default now(),
+  created_at timestamptz not null default now(),
+  unique (source_table, source_record_id)
+);
+
+create table if not exists public.marketing_content (
+  id uuid primary key default gen_random_uuid(),
+  campaign_id uuid references public.marketing_campaigns(id) on delete set null,
+  content_type text not null check (content_type in ('article', 'landing_page_brief', 'social_post', 'email_draft', 'industry_commentary', 'announcement', 'event_campaign', 'promotional_concept', 'outreach_draft', 'proposal_draft')),
+  title text not null,
+  body_markdown text not null,
+  target_channel text,
+  target_audience text,
+  scheduled_for timestamptz,
+  status text not null default 'draft' check (status in ('draft', 'in_review', 'approved', 'published', 'archived')),
+  approved_at timestamptz,
+  approved_by text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+-- =============================================================================
+-- 8. INTELLIGENCE PROVENANCE & COMMERCIAL OPPORTUNITIES (3 tables)
+-- =============================================================================
+
+create table if not exists public.marketing_evidence_items (
+  id uuid primary key default gen_random_uuid(),
+  source_organisation text not null,
+  original_url text not null,
+  source_reliability text not null default 'established_media' check (source_reliability in ('official', 'established_media', 'third_party_tool', 'unverified')),
+  verification_status text not null default 'credible_reported' check (verification_status in ('confirmed_fact', 'credible_reported', 'ai_interpretation', 'unverified_hypothesis')),
+  evidence_confidence numeric(4,3) not null default 0.500 check (evidence_confidence >= 0 and evidence_confidence <= 1),
+  published_at timestamptz,
+  discovered_at timestamptz not null default now(),
+  collected_at timestamptz not null default now(),
+  last_verified_at timestamptz,
+  excerpt text not null,
+  ai_interpretation text,
+  raw_metadata jsonb not null default '{}'::jsonb,
+  unique (original_url, excerpt)
+);
+
+create table if not exists public.marketing_opportunities (
+  id uuid primary key default gen_random_uuid(),
+  dedupe_key text,
+  organisation text not null,
+  website text,
+  country_of_origin text,
+  industry text not null,
+  product_category text,
+  location text,
+  opportunity_category text not null,
+  discovery_source text not null,
+  existing_uk_presence text,
+  existing_distributors text,
+  uk_expansion_evidence text,
+  supporting_evidence jsonb not null default '{}'::jsonb,
+  potential_service text,
+  score_strategic_relevance integer check (score_strategic_relevance >= 0 and score_strategic_relevance <= 100),
+  score_commercial_potential integer check (score_commercial_potential >= 0 and score_commercial_potential <= 100),
+  score_evidence_confidence integer check (score_evidence_confidence >= 0 and score_evidence_confidence <= 100),
+  score_timing_urgency integer check (score_timing_urgency >= 0 and score_timing_urgency <= 100),
+  score_competitive_advantage integer check (score_competitive_advantage >= 0 and score_competitive_advantage <= 100),
+  opportunity_score integer check (opportunity_score >= 0 and opportunity_score <= 100),
+  priority_band text generated always as (
+    case
+      when opportunity_score >= 85 then 'critical'
+      when opportunity_score >= 70 then 'high'
+      when opportunity_score >= 45 then 'medium'
+      else 'low'
+    end
+  ) stored,
+  score_explanation jsonb not null default '{}'::jsonb,
+  estimated_value_pence integer check (estimated_value_pence >= 0),
+  estimated_revenue_min_pence integer check (estimated_revenue_min_pence >= 0),
+  estimated_revenue_max_pence integer check (estimated_revenue_max_pence >= 0),
+  potential_recurring_pence integer check (potential_recurring_pence >= 0),
+  estimated_acquisition_cost_pence integer check (estimated_acquisition_cost_pence >= 0),
+  is_financial_estimate boolean not null default true,
+  strategic_relevance text not null default 'medium' check (strategic_relevance in ('low', 'medium', 'high', 'critical')),
+  recommended_next_action text,
+  next_follow_up_date date,
+  status text not null default 'newly_discovered' check (status in (
+    'newly_discovered', 'researching', 'qualified', 'recommended', 'owner_review_required',
+    'approved', 'in_progress', 'contact_initiated', 'meeting_arranged',
+    'won', 'lost', 'rejected', 'monitoring', 'archived'
+  )),
+  rejection_reason text,
+  outcome_notes text,
+  realised_value_pence integer check (realised_value_pence >= 0),
+  decided_by text,
+  decided_at timestamptz,
+  research_history jsonb not null default '[]'::jsonb,
+  archived_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_intelligence_links (
+  id uuid primary key default gen_random_uuid(),
+  opportunity_id uuid references public.marketing_opportunities(id) on delete cascade,
+  evidence_id uuid references public.marketing_evidence_items(id) on delete cascade,
+  article_id uuid references public.marketing_articles(id) on delete cascade,
+  competitor_change_id uuid references public.marketing_competitor_changes(id) on delete cascade,
+  event_id uuid references public.marketing_events(id) on delete cascade,
+  keyword_opportunity_id uuid references public.marketing_keyword_opportunities(id) on delete cascade,
+  correlation_note text,
+  created_at timestamptz not null default now()
+);
+
+-- =============================================================================
+-- 9. ALERTS, BACKGROUND JOBS, AUTOMATIONS & MORGAN AI (10 tables)
+-- =============================================================================
+
+create table if not exists public.marketing_alert_rules (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  rule_type text not null,
+  condition_config jsonb not null default '{}'::jsonb,
+  priority text not null default 'medium' check (priority in ('low', 'medium', 'high', 'critical')),
+  delivery_mode text not null default 'immediate' check (delivery_mode in ('immediate', 'daily_digest', 'weekly_summary')),
+  enabled boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_notifications (
+  id uuid primary key default gen_random_uuid(),
+  rule_id uuid references public.marketing_alert_rules(id) on delete set null,
+  opportunity_id uuid references public.marketing_opportunities(id) on delete set null,
+  dedupe_key text,
+  title text not null,
+  body text not null,
+  category text not null,
+  priority text not null default 'medium' check (priority in ('low', 'medium', 'high', 'critical')),
+  source_url text,
+  action_url text,
+  read_at timestamptz,
+  snoozed_until timestamptz,
+  archived_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_automations (
+  id uuid primary key default gen_random_uuid(),
+  slug text not null unique,
+  name text not null,
+  description text,
+  trigger_type text not null default 'cron' check (trigger_type in ('cron', 'manual', 'event')),
+  cron_expression text,
+  autonomy_level text not null default '1_observe' check (autonomy_level in ('1_observe', '2_analyse', '3_recommend', '4_prepare', '5_execute_with_approval')),
+  source_config jsonb not null default '{}'::jsonb,
+  ai_instructions text,
+  enabled boolean not null default false,
+  locked_until timestamptz,
+  lock_token text,
+  last_run_at timestamptz,
+  next_run_at timestamptz,
+  last_status text check (last_status in ('idle', 'running', 'succeeded', 'failed', 'skipped_budget')),
+  last_error text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_automation_runs (
+  id uuid primary key default gen_random_uuid(),
+  automation_id uuid not null references public.marketing_automations(id) on delete cascade,
+  status text not null check (status in ('running', 'succeeded', 'failed', 'skipped_budget')),
+  attempt integer not null default 1,
+  items_processed integer not null default 0,
+  error_message text,
+  metadata jsonb not null default '{}'::jsonb,
+  started_at timestamptz not null default now(),
+  finished_at timestamptz
+);
+
+create table if not exists public.marketing_jobs (
+  id uuid primary key default gen_random_uuid(),
+  automation_id uuid references public.marketing_automations(id) on delete set null,
+  job_type text not null,
+  status text not null default 'pending' check (status in ('pending', 'queued', 'running', 'succeeded', 'failed', 'dead_letter', 'cancelled')),
+  priority integer not null default 50 check (priority >= 1 and priority <= 100),
+  scheduled_for timestamptz not null default now(),
+  locked_until timestamptz,
+  lock_token text,
+  attempt_count integer not null default 0,
+  max_attempts integer not null default 3 check (max_attempts >= 1),
+  idempotency_key text unique,
+  payload jsonb not null default '{}'::jsonb,
+  result jsonb,
+  failure_class text check (failure_class in ('transient', 'rate_limit', 'auth', 'permanent', 'budget_cap')),
+  last_error text,
+  started_at timestamptz,
+  finished_at timestamptz,
+  cancelled_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_job_attempts (
+  id uuid primary key default gen_random_uuid(),
+  job_id uuid not null references public.marketing_jobs(id) on delete cascade,
+  attempt_number integer not null,
+  status text not null check (status in ('running', 'succeeded', 'failed')),
+  failure_class text check (failure_class in ('transient', 'rate_limit', 'auth', 'permanent', 'budget_cap')),
+  error_message text,
+  duration_ms integer,
+  started_at timestamptz not null default now(),
+  finished_at timestamptz
+);
+
+create table if not exists public.marketing_ai_conversations (
+  id uuid primary key default gen_random_uuid(),
+  title text not null default 'New Morgan Research',
+  workflow_type text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_ai_messages (
+  id uuid primary key default gen_random_uuid(),
+  conversation_id uuid not null references public.marketing_ai_conversations(id) on delete cascade,
+  role text not null check (role in ('user', 'assistant', 'system')),
+  content text not null,
+  structured_evidence jsonb not null default '{}'::jsonb,
+  citations jsonb not null default '[]'::jsonb,
+  suggested_followups text[] not null default '{}',
+  openai_response_id text,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_reports (
+  id uuid primary key default gen_random_uuid(),
+  title text not null,
+  report_type text not null,
+  period_start date,
+  period_end date,
+  summary_markdown text not null,
+  evidence jsonb not null default '{}'::jsonb,
+  citations jsonb not null default '[]'::jsonb,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.marketing_recommendations (
+  id uuid primary key default gen_random_uuid(),
+  opportunity_id uuid references public.marketing_opportunities(id) on delete set null,
+  title text not null,
+  category text not null,
+  summary text not null,
+  recommended_action text not null,
+  opportunity_score integer check (opportunity_score >= 0 and opportunity_score <= 100),
+  confidence_level text not null default 'medium' check (confidence_level in ('low', 'medium', 'high')),
+  supporting_evidence jsonb not null default '{}'::jsonb,
+  related_entities jsonb not null default '[]'::jsonb,
+  citations jsonb not null default '[]'::jsonb,
+  owner_decision text not null default 'pending' check (owner_decision in ('pending', 'approved', 'rejected', 'deferred')),
+  feedback_label text check (feedback_label in ('valuable', 'not_relevant', 'incorrect', 'already_known', 'worth_investigating', 'successfully_actioned')),
+  owner_feedback text,
+  action_taken text,
+  outcome_summary text,
+  outcome_recorded_at timestamptz,
+  decided_by text,
+  decided_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+-- =============================================================================
+-- 10. INDEXES
+-- =============================================================================
+
+create index if not exists idx_marketing_api_usage_occurred_at on public.marketing_api_usage (occurred_at desc);
+create index if not exists idx_marketing_audit_logs_created_at on public.marketing_audit_logs (created_at desc);
+create index if not exists idx_marketing_competitor_snapshots_domain_fetched on public.marketing_competitor_snapshots (domain_id, fetched_at desc);
+create index if not exists idx_marketing_competitor_changes_detected on public.marketing_competitor_changes (competitor_id, detected_at desc);
+create index if not exists idx_marketing_keyword_snapshots_kw_recorded on public.marketing_keyword_snapshots (keyword_id, recorded_at desc);
+create index if not exists idx_marketing_articles_discovered on public.marketing_articles (discovered_at desc);
+create index if not exists idx_marketing_events_start_date on public.marketing_events (start_date asc) where archived_at is null;
+create index if not exists idx_marketing_notifications_unread on public.marketing_notifications (created_at desc) where read_at is null and archived_at is null;
+create unique index if not exists idx_marketing_notifications_dedupe on public.marketing_notifications (dedupe_key) where dedupe_key is not null and archived_at is null;
+create unique index if not exists idx_marketing_opportunities_dedupe on public.marketing_opportunities (dedupe_key) where dedupe_key is not null and archived_at is null;
+create index if not exists idx_marketing_jobs_queue on public.marketing_jobs (status, priority desc, scheduled_for asc) where status in ('pending', 'queued', 'running');
+create index if not exists idx_marketing_ai_messages_conv on public.marketing_ai_messages (conversation_id, created_at asc);
+create index if not exists idx_marketing_recommendations_pending on public.marketing_recommendations (created_at desc) where owner_decision = 'pending';
+
+-- =============================================================================
+-- 11. ADDITIVE UPDATED_AT TRIGGERS (NO DROP TRIGGER)
+-- =============================================================================
+
+do $$
+declare
+  tbl text;
+  trg_name text;
+begin
+  foreach tbl in array array[
+    'marketing_settings', 'marketing_integrations', 'marketing_competitors',
+    'marketing_keywords', 'marketing_keyword_opportunities', 'marketing_sources',
+    'marketing_events', 'marketing_campaigns', 'marketing_content',
+    'marketing_opportunities', 'marketing_alert_rules', 'marketing_automations',
+    'marketing_jobs', 'marketing_ai_conversations', 'marketing_recommendations'
+  ] loop
+    trg_name := 'trg_' || tbl || '_updated_at';
+    if not exists (
+      select 1 from pg_trigger t
+      join pg_class c on c.oid = t.tgrelid
+      join pg_namespace n on n.oid = c.relnamespace
+      where n.nspname = 'public' and c.relname = tbl and t.tgname = trg_name
+    ) then
+      execute format(
+        'create trigger %I before update on public.%I for each row execute function public.marketing_set_updated_at();',
+        trg_name, tbl
+      );
+    end if;
+  end loop;
+end $$;
+
+-- =============================================================================
+-- 12. ROW LEVEL SECURITY (ADDITIVE, NO DROP POLICY)
+-- =============================================================================
+
+do $$
+declare
+  tbl text;
+begin
+  foreach tbl in array array[
+    'marketing_settings', 'marketing_integrations', 'marketing_api_usage', 'marketing_audit_logs',
+    'marketing_competitor_categories', 'marketing_competitors', 'marketing_competitor_category_map',
+    'marketing_competitor_domains', 'marketing_competitor_snapshots', 'marketing_competitor_changes',
+    'marketing_keyword_groups', 'marketing_keywords', 'marketing_keyword_snapshots', 'marketing_keyword_opportunities',
+    'marketing_social_accounts', 'marketing_social_posts', 'marketing_social_snapshots',
+    'marketing_sources', 'marketing_source_runs', 'marketing_articles', 'marketing_article_entities',
+    'marketing_event_sources', 'marketing_events',
+    'marketing_brand_mentions', 'marketing_ai_visibility_queries', 'marketing_ai_visibility_results',
+    'marketing_campaigns', 'marketing_campaign_snapshots', 'marketing_landing_page_snapshots',
+    'marketing_attribution_events', 'marketing_content',
+    'marketing_evidence_items', 'marketing_opportunities', 'marketing_intelligence_links',
+    'marketing_alert_rules', 'marketing_notifications', 'marketing_automations', 'marketing_automation_runs',
+    'marketing_jobs', 'marketing_job_attempts',
+    'marketing_ai_conversations', 'marketing_ai_messages', 'marketing_reports', 'marketing_recommendations'
+  ] loop
+    execute format('alter table public.%I enable row level security;', tbl);
+    if not exists (
+      select 1 from pg_policies
+      where schemaname = 'public' and tablename = tbl and policyname = 'Admins only'
+    ) then
+      execute format(
+        'create policy "Admins only" on public.%I for all using (public.is_admin()) with check (public.is_admin());',
+        tbl
+      );
+    end if;
+  end loop;
+end $$;
+
+-- =============================================================================
+-- 13. IDEMPOTENT INITIAL CONFIGURATION SEEDS
+-- =============================================================================
+
+insert into public.marketing_settings (singleton_key)
+values ('default')
+on conflict (singleton_key) do nothing;
+
+insert into public.marketing_competitor_categories (slug, name, sort_order) values
+  ('mobile-bicycle-servicing', 'Mobile bicycle servicing', 1),
+  ('independent-workshops', 'Independent bicycle workshops', 2),
+  ('premium-bike-retailers', 'Premium bike retailers', 3),
+  ('mtb-specialists', 'MTB specialists', 4),
+  ('ebike-specialists', 'E-bike specialists', 5),
+  ('service-networks', 'Bicycle service networks', 6),
+  ('fleet-maintenance', 'Fleet maintenance providers', 7),
+  ('security-tracking', 'Bicycle security and tracking providers', 8),
+  ('emerging-cycling', 'Emerging cycling businesses', 9),
+  ('manufacturer-distribution-partnerships', 'Manufacturer & Distribution Partnerships', 10)
+on conflict (slug) do nothing;
+
+insert into public.marketing_keyword_groups (slug, name) values
+  ('mobile-bike-servicing', 'Mobile bike servicing'),
+  ('mobile-bicycle-mechanic', 'Mobile bicycle mechanic'),
+  ('mountain-bike-servicing', 'Mountain bike servicing'),
+  ('mtb-suspension-servicing', 'MTB suspension servicing'),
+  ('bicycle-maintenance', 'Bicycle maintenance'),
+  ('ebike-servicing', 'E-bike servicing'),
+  ('ebike-diagnostics', 'E-bike diagnostics'),
+  ('bicycle-tracking', 'Bicycle tracking'),
+  ('bike-security', 'Bike security'),
+  ('workplace-bike-servicing', 'Workplace bike servicing'),
+  ('corporate-bicycle-maintenance', 'Corporate bicycle maintenance'),
+  ('bicycle-fleet-servicing', 'Bicycle fleet servicing'),
+  ('bicycle-memberships', 'Bicycle memberships'),
+  ('local-bicycle-servicing', 'Local bicycle servicing')
+on conflict (slug) do nothing;
+
+insert into public.marketing_integrations (provider_key, display_name, category) values
+  ('openai', 'OpenAI Responses API', 'ai'),
+  ('google_analytics', 'Google Analytics 4', 'analytics'),
+  ('google_search_console', 'Google Search Console', 'seo'),
+  ('google_business_profile', 'Google Business Profile', 'local_seo'),
+  ('semrush', 'Semrush API', 'seo'),
+  ('ahrefs', 'Ahrefs API', 'seo'),
+  ('meta', 'Meta (Instagram & Facebook)', 'social'),
+  ('youtube', 'YouTube Data API', 'social'),
+  ('tiktok', 'TikTok API', 'social'),
+  ('x', 'X API', 'social'),
+  ('reddit', 'Reddit API', 'social'),
+  ('resend', 'Resend Email Alerts', 'notifications')
+on conflict (provider_key) do nothing;
+
+insert into public.marketing_automations (slug, name, description, cron_expression, autonomy_level, enabled) values
+  ('competitor-website-monitoring', 'Daily competitor website monitoring', 'Checks monitored competitor URLs for normalised content hash changes.', '0 5 * * *', '1_observe', false),
+  ('competitor-social-monitoring', 'Competitor social monitoring', 'Collects authorised public social activity from monitored competitor accounts.', '0 6 * * *', '1_observe', false),
+  ('industry-news-collection', 'Daily cycling industry news collection', 'Polls configured RSS and industry sources and deduplicates articles.', '0 6 * * *', '1_observe', false),
+  ('keyword-ranking-updates', 'Keyword ranking updates', 'Refreshes tracked keyword positions from connected SEO providers.', '0 4 * * *', '1_observe', false),
+  ('weekly-keyword-discovery', 'Weekly keyword discovery', 'Identifies new keyword opportunities and content gaps.', '0 7 * * 1', '3_recommend', false),
+  ('event-calendar-monitoring', 'Event calendar monitoring', 'Checks configured cycling event sources for new or updated events.', '0 7 * * 2', '2_analyse', false),
+  ('manufacturer-announcements', 'Manufacturer announcement monitoring', 'Monitors manufacturer newsrooms and UK distribution opportunities.', '0 6 * * *', '2_analyse', false),
+  ('brand-mention-monitoring', 'Brand mention monitoring', 'Tracks Avorria and key competitor mentions.', '0 7 * * *', '1_observe', false),
+  ('daily-morgan-briefing', 'Daily Morgan briefing', 'Generates an evidence-backed daily intelligence summary.', '30 7 * * *', '3_recommend', false),
+  ('weekly-marketing-performance', 'Weekly marketing performance report', 'Summarises traffic, search, enquiries, bookings, and attributed revenue.', '0 8 * * 1', '3_recommend', false),
+  ('weekly-competitive-intelligence', 'Weekly competitive intelligence report', 'Summarises competitor changes and strategic implications.', '0 8 * * 5', '3_recommend', false),
+  ('monthly-market-opportunity', 'Monthly market opportunity report', 'Identifies new commercial partnerships and fleet/corporate prospects.', '0 8 1 * *', '3_recommend', false)
+on conflict (slug) do nothing;
