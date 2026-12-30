@@ -1,54 +1,37 @@
 -- =============================================================================
 -- AVORRIA MARKETING INTELLIGENCE — HARDENED ADDITIVE FOUNDATION MIGRATION
 -- Target Supabase Project: srwnksmwmnctpuntsdxf (Avorria Performance)
--- Reconciles: Master Build Directive + Directive 014 (Morgan) + Directive 015
+-- Reconciles: Master Build Directive + Directive 014 + Directive 015 + Directive 016
 --
 -- SAFETY GUARANTEES:
 -- 1. Explicit transactional execution (BEGIN ... COMMIT).
--- 2. Strictly additive: only creates public.marketing_* tables, indexes, triggers & functions.
--- 3. Preflight checks abort if incompatible pre-existing marketing_* objects exist
---    or if public.is_admin() / public.control_records do not match expected signatures.
+-- 2. Initial-install preflight: requires ZERO existing public.marketing_* relations,
+--    functions, or triggers. Aborts on any partial, complete, or colliding object.
+-- 3. No silent function/trigger/policy skipping.
 -- 4. Zero DROP TABLE, zero TRUNCATE, zero ALTER on existing Avorria tables.
--- 5. SECURITY INVOKER functions with explicit search_path = public and REVOKE FROM PUBLIC.
--- 6. RLS enabled on all 44 tables with default-deny for anon/public.
+-- 5. SECURITY INVOKER functions with explicit search_path = public; EXECUTE granted
+--    exclusively to service_role (revoked from PUBLIC, anon, authenticated).
+-- 6. Post-creation verification of all 44 tables, RLS policies, triggers, and functions.
 -- 7. Do NOT apply remotely until reviewed and approved by the owner.
 -- =============================================================================
 
 begin;
 
 -- -----------------------------------------------------------------------------
--- 0. PREFLIGHT SAFETY CHECKS
+-- 0. INITIAL-INSTALL PREFLIGHT SAFETY CHECKS (ZERO EXISTING MARKETING OBJECTS)
 -- -----------------------------------------------------------------------------
 do $$
 declare
-  expected_tables text[] := array[
-    'marketing_settings', 'marketing_integrations', 'marketing_api_usage', 'marketing_audit_logs',
-    'marketing_competitor_categories', 'marketing_competitors', 'marketing_competitor_category_map',
-    'marketing_competitor_domains', 'marketing_competitor_snapshots', 'marketing_competitor_changes',
-    'marketing_keyword_groups', 'marketing_keywords', 'marketing_keyword_snapshots', 'marketing_keyword_opportunities',
-    'marketing_social_accounts', 'marketing_social_posts', 'marketing_social_snapshots',
-    'marketing_sources', 'marketing_source_runs', 'marketing_articles', 'marketing_article_entities',
-    'marketing_event_sources', 'marketing_events',
-    'marketing_brand_mentions', 'marketing_ai_visibility_queries', 'marketing_ai_visibility_results',
-    'marketing_campaigns', 'marketing_campaign_snapshots', 'marketing_landing_page_snapshots',
-    'marketing_attribution_events', 'marketing_content',
-    'marketing_evidence_items', 'marketing_opportunities', 'marketing_intelligence_links',
-    'marketing_alert_rules', 'marketing_notifications', 'marketing_automations', 'marketing_automation_runs',
-    'marketing_jobs', 'marketing_job_attempts',
-    'marketing_ai_conversations', 'marketing_ai_messages', 'marketing_reports', 'marketing_recommendations'
-  ];
-  existing_tables text[];
-  missing_tables text[];
-  unexpected_tables text[];
-  fn_rettype text;
-  fn_prosecdef boolean;
+  colliding_relations text[];
+  colliding_functions text[];
+  colliding_triggers text[];
 begin
   -- Verify existing Avorria operational table
   if not exists (
     select 1 from information_schema.tables
-    where table_schema = 'public' and table_name = 'control_records'
+    where table_schema = 'public' and table_name = 'control_records' and table_type = 'BASE TABLE'
   ) then
-    raise exception 'Preflight failed: expected Avorria table public.control_records does not exist.';
+    raise exception 'Preflight failed: expected Avorria base table public.control_records does not exist.';
   end if;
 
   -- Verify exact zero-argument signature and boolean return type of public.is_admin()
@@ -63,61 +46,77 @@ begin
     raise exception 'Preflight failed: expected zero-argument boolean function public.is_admin() does not exist.';
   end if;
 
-  -- Check all pre-existing marketing_* tables against full 44-table manifest
-  select coalesce(array_agg(table_name order by table_name), '{}')
-  into existing_tables
-  from information_schema.tables
-  where table_schema = 'public' and table_name like 'marketing_%';
+  -- Require ZERO pre-existing public.marketing_* relations (tables, views, matviews, sequences, etc.)
+  select coalesce(array_agg(c.relname || ' (' || c.relkind::text || ')' order by c.relname), '{}')
+  into colliding_relations
+  from pg_class c
+  join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = 'public' and c.relname like 'marketing\_%' escape '\';
 
-  if array_length(existing_tables, 1) is not null then
-    select coalesce(array_agg(t), '{}') into missing_tables
-    from unnest(expected_tables) as t
-    where not (t = any(existing_tables));
-
-    select coalesce(array_agg(t), '{}') into unexpected_tables
-    from unnest(existing_tables) as t
-    where not (t = any(expected_tables));
-
-    if array_length(missing_tables, 1) is not null or array_length(unexpected_tables, 1) is not null then
-      raise exception 'Preflight failed: incompatible pre-existing marketing_* schema. Missing: %, Unexpected: %',
-        missing_tables, unexpected_tables;
-    end if;
+  if array_length(colliding_relations, 1) is not null then
+    raise exception 'Preflight failed: initial install requires zero existing public.marketing_* relations. Found: %', colliding_relations;
   end if;
 
-  -- Verify marketing_set_updated_at() if it already exists
-  select pg_catalog.format_type(p.prorettype, null), p.prosecdef
-  into fn_rettype, fn_prosecdef
+  -- Require ZERO pre-existing public.marketing_* functions or overloads
+  select coalesce(array_agg(p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' order by p.proname), '{}')
+  into colliding_functions
   from pg_proc p
   join pg_namespace n on n.oid = p.pronamespace
-  where n.nspname = 'public' and p.proname = 'marketing_set_updated_at' and p.pronargs = 0;
+  where n.nspname = 'public' and p.proname like 'marketing\_%' escape '\';
 
-  if found and (fn_rettype <> 'trigger' or fn_prosecdef = true) then
-    raise exception 'Preflight failed: existing public.marketing_set_updated_at() has incompatible signature or security mode.';
+  if array_length(colliding_functions, 1) is not null then
+    raise exception 'Preflight failed: found pre-existing public.marketing_* functions: %', colliding_functions;
+  end if;
+
+  -- Require ZERO pre-existing trg_marketing_* triggers in public
+  select coalesce(array_agg(t.tgname || ' on ' || c.relname order by t.tgname), '{}')
+  into colliding_triggers
+  from pg_trigger t
+  join pg_class c on c.oid = t.tgrelid
+  join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = 'public' and t.tgname like 'trg\_marketing\_%' escape '\';
+
+  if array_length(colliding_triggers, 1) is not null then
+    raise exception 'Preflight failed: found pre-existing trg_marketing_* triggers: %', colliding_triggers;
   end if;
 end $$;
 
--- Create shared updated_at trigger function ONLY if it does not already exist (SECURITY INVOKER)
-do $$
+create function public.marketing_set_updated_at()
+returns trigger
+language plpgsql
+security invoker
+set search_path = public
+as $$
 begin
-  if not exists (
-    select 1 from pg_proc p
-    join pg_namespace n on n.oid = p.pronamespace
-    where n.nspname = 'public' and p.proname = 'marketing_set_updated_at' and p.pronargs = 0
-  ) then
-    create function public.marketing_set_updated_at()
-    returns trigger
-    language plpgsql
-    security invoker
-    set search_path = public
-    as $fn$
-    begin
-      new.updated_at = now();
-      return new;
-    end;
-    $fn$;
-    revoke all on function public.marketing_set_updated_at() from public;
+  new.updated_at = now();
+  return new;
+end;
+$$;
+revoke all on function public.marketing_set_updated_at() from public;
+
+create function public.marketing_validate_job_transition()
+returns trigger
+language plpgsql
+security invoker
+set search_path = public
+as $$
+begin
+  if old.status = new.status then
+    return new;
   end if;
-end $$;
+
+  if (old.status = 'pending' and new.status in ('queued', 'running', 'cancelled'))
+     or (old.status = 'queued' and new.status in ('running', 'cancelled'))
+     or (old.status = 'running' and new.status in ('succeeded', 'failed', 'dead_letter', 'queued', 'cancelled'))
+     or (old.status = 'failed' and new.status in ('queued', 'running', 'dead_letter', 'cancelled'))
+     or (old.status = 'dead_letter' and new.status in ('queued', 'cancelled')) then
+    return new;
+  end if;
+
+  raise exception 'Invalid marketing_jobs status transition: % -> %', old.status, new.status;
+end;
+$$;
+revoke all on function public.marketing_validate_job_transition() from public;
 
 -- =============================================================================
 -- 1. SETTINGS, INTEGRATIONS, API USAGE & AUDIT (4 tables)
@@ -174,6 +173,7 @@ create table if not exists public.marketing_api_usage (
   output_tokens integer not null default 0 check (output_tokens >= 0),
   request_count integer not null default 1 check (request_count >= 0),
   estimated_cost_pence integer not null default 0 check (estimated_cost_pence >= 0),
+  reservation_status text not null default 'settled' check (reservation_status in ('reserved', 'settled', 'failed', 'expired_reconciled')),
   metadata jsonb not null default '{}'::jsonb,
   occurred_at timestamptz not null default now()
 );
@@ -260,7 +260,7 @@ create table if not exists public.marketing_competitor_snapshots (
 create table if not exists public.marketing_competitor_changes (
   id uuid primary key default gen_random_uuid(),
   competitor_id uuid not null references public.marketing_competitors(id) on delete cascade,
-  domain_id uuid references public.marketing_competitor_domains(id) on delete set null,
+  domain_id uuid,
   change_category text not null,
   previous_observation text,
   new_observation text not null,
@@ -269,7 +269,11 @@ create table if not exists public.marketing_competitor_changes (
   ai_assessment text,
   commercial_significance text not null default 'medium' check (commercial_significance in ('low', 'medium', 'high', 'critical')),
   recommended_response text,
-  detected_at timestamptz not null default now()
+  detected_at timestamptz not null default now(),
+  constraint fk_marketing_changes_domain_owner
+    foreign key (competitor_id, domain_id)
+    references public.marketing_competitor_domains(competitor_id, id)
+    on delete set null (domain_id)
 );
 
 -- =============================================================================
@@ -543,17 +547,17 @@ create table if not exists public.marketing_campaign_snapshots (
   campaign_id uuid references public.marketing_campaigns(id) on delete cascade,
   snapshot_date date not null,
   channel text not null default 'all',
-  sessions integer not null default 0,
-  organic_sessions integer not null default 0,
-  impressions integer not null default 0,
-  clicks integer not null default 0,
-  avg_position numeric(6,2),
+  sessions integer not null default 0 check (sessions >= 0),
+  organic_sessions integer not null default 0 check (organic_sessions >= 0),
+  impressions integer not null default 0 check (impressions >= 0),
+  clicks integer not null default 0 check (clicks >= 0),
+  avg_position numeric(6,2) check (avg_position is null or avg_position >= 0),
   spend_pence integer not null default 0 check (spend_pence >= 0),
-  enquiries_count integer not null default 0,
-  bookings_count integer not null default 0,
-  attributed_revenue_pence integer not null default 0,
-  conversion_rate numeric(6,4),
-  acquisition_cost_pence integer,
+  enquiries_count integer not null default 0 check (enquiries_count >= 0),
+  bookings_count integer not null default 0 check (bookings_count >= 0),
+  attributed_revenue_pence integer not null default 0 check (attributed_revenue_pence >= 0),
+  conversion_rate numeric(6,4) check (conversion_rate is null or (conversion_rate >= 0 and conversion_rate <= 1)),
+  acquisition_cost_pence integer check (acquisition_cost_pence is null or acquisition_cost_pence >= 0),
   source_provider text not null,
   created_at timestamptz not null default now(),
   unique (campaign_id, snapshot_date, channel, source_provider)
@@ -563,14 +567,14 @@ create table if not exists public.marketing_landing_page_snapshots (
   id uuid primary key default gen_random_uuid(),
   page_path text not null,
   snapshot_date date not null,
-  sessions integer not null default 0,
-  organic_sessions integer not null default 0,
-  impressions integer not null default 0,
-  clicks integer not null default 0,
-  avg_position numeric(6,2),
-  enquiries_count integer not null default 0,
-  bookings_count integer not null default 0,
-  conversion_rate numeric(6,4),
+  sessions integer not null default 0 check (sessions >= 0),
+  organic_sessions integer not null default 0 check (organic_sessions >= 0),
+  impressions integer not null default 0 check (impressions >= 0),
+  clicks integer not null default 0 check (clicks >= 0),
+  avg_position numeric(6,2) check (avg_position is null or avg_position >= 0),
+  enquiries_count integer not null default 0 check (enquiries_count >= 0),
+  bookings_count integer not null default 0 check (bookings_count >= 0),
+  conversion_rate numeric(6,4) check (conversion_rate is null or (conversion_rate >= 0 and conversion_rate <= 1)),
   source_provider text not null,
   created_at timestamptz not null default now(),
   unique (page_path, snapshot_date, source_provider)
@@ -888,17 +892,18 @@ create index if not exists idx_marketing_events_start_date on public.marketing_e
 create index if not exists idx_marketing_notifications_unread on public.marketing_notifications (created_at desc) where read_at is null and archived_at is null;
 create unique index if not exists idx_marketing_notifications_dedupe on public.marketing_notifications (dedupe_key) where dedupe_key is not null and archived_at is null;
 create unique index if not exists idx_marketing_opportunities_dedupe on public.marketing_opportunities (dedupe_key) where dedupe_key is not null and archived_at is null;
-create index if not exists idx_marketing_jobs_queue on public.marketing_jobs (status, priority desc, scheduled_for asc) where status in ('pending', 'queued', 'running');
-create index if not exists idx_marketing_jobs_automation on public.marketing_jobs (automation_id);
-create index if not exists idx_marketing_job_attempts_job on public.marketing_job_attempts (job_id, attempt_number);
-create index if not exists idx_marketing_intelligence_links_opp on public.marketing_intelligence_links (opportunity_id);
+create index idx_marketing_jobs_queue on public.marketing_jobs (status, priority desc, scheduled_for asc) where status in ('pending', 'queued', 'running');
+create index idx_marketing_jobs_automation on public.marketing_jobs (automation_id);
+create index idx_marketing_job_attempts_job on public.marketing_job_attempts (job_id, attempt_number);
+create unique index idx_marketing_job_attempts_one_running on public.marketing_job_attempts (job_id) where status = 'running';
+create index idx_marketing_intelligence_links_opp on public.marketing_intelligence_links (opportunity_id);
 create index if not exists idx_marketing_attribution_campaign on public.marketing_attribution_events (campaign_id, occurred_at desc);
 create index if not exists idx_marketing_campaign_snapshots_lookup on public.marketing_campaign_snapshots (campaign_id, snapshot_date desc);
 create index if not exists idx_marketing_ai_messages_conv on public.marketing_ai_messages (conversation_id, created_at asc);
 create index if not exists idx_marketing_recommendations_pending on public.marketing_recommendations (created_at desc) where owner_decision = 'pending';
 
 -- =============================================================================
--- 11. ADDITIVE UPDATED_AT TRIGGERS (NO DROP TRIGGER)
+-- 11. UPDATED_AT & STATE TRANSITION TRIGGERS (STRICT INITIAL INSTALL)
 -- =============================================================================
 
 do $$
@@ -914,32 +919,19 @@ begin
     'marketing_jobs', 'marketing_ai_conversations', 'marketing_recommendations'
   ] loop
     trg_name := 'trg_' || tbl || '_updated_at';
-    if not exists (
-      select 1 from pg_trigger t
-      join pg_class c on c.oid = t.tgrelid
-      join pg_namespace n on n.oid = c.relnamespace
-      where n.nspname = 'public' and c.relname = tbl and t.tgname = trg_name
-    ) then
-      execute format(
-        'create trigger %I before update on public.%I for each row execute function public.marketing_set_updated_at();',
-        trg_name, tbl
-      );
-    else
-      if not exists (
-        select 1 from pg_trigger t
-        join pg_class c on c.oid = t.tgrelid
-        join pg_namespace n on n.oid = c.relnamespace
-        where n.nspname = 'public' and c.relname = tbl and t.tgname = trg_name
-          and pg_get_triggerdef(t.oid) ilike '%marketing_set_updated_at()%'
-      ) then
-        raise exception 'Trigger % on public.% exists with unexpected definition.', trg_name, tbl;
-      end if;
-    end if;
+    execute format(
+      'create trigger %I before update on public.%I for each row execute function public.marketing_set_updated_at();',
+      trg_name, tbl
+    );
   end loop;
 end $$;
 
+create trigger trg_marketing_jobs_state_transition
+  before update of status on public.marketing_jobs
+  for each row execute function public.marketing_validate_job_transition();
+
 -- =============================================================================
--- 12. ROW LEVEL SECURITY (ADDITIVE, NO DROP POLICY)
+-- 12. ROW LEVEL SECURITY (STRICT INITIAL INSTALL)
 -- =============================================================================
 
 do $$
@@ -963,27 +955,10 @@ begin
     'marketing_ai_conversations', 'marketing_ai_messages', 'marketing_reports', 'marketing_recommendations'
   ] loop
     execute format('alter table public.%I enable row level security;', tbl);
-    if not exists (
-      select 1 from pg_policies
-      where schemaname = 'public' and tablename = tbl and policyname = 'Admins only'
-    ) then
-      execute format(
-        'create policy "Admins only" on public.%I for all using (public.is_admin()) with check (public.is_admin());',
-        tbl
-      );
-    else
-      if not exists (
-        select 1 from pg_policies
-        where schemaname = 'public' and tablename = tbl and policyname = 'Admins only'
-          and cmd = 'ALL'
-          and permissive = 'PERMISSIVE'
-          and 'public'::name = any(roles)
-          and qual = 'is_admin()'
-          and with_check = 'is_admin()'
-      ) then
-        raise exception 'Policy "Admins only" on public.% exists with unexpected definition.', tbl;
-      end if;
-    end if;
+    execute format(
+      'create policy "Admins only" on public.%I for all using (public.is_admin()) with check (public.is_admin());',
+      tbl
+    );
   end loop;
 end $$;
 
@@ -1056,97 +1031,204 @@ insert into public.marketing_automations (slug, name, description, cron_expressi
 on conflict (slug) do nothing;
 
 -- =============================================================================
--- 14. ATOMIC AI BUDGET RESERVATION FUNCTION (SECURITY INVOKER)
+-- 14. ATOMIC AI BUDGET RESERVATION FUNCTION (SECURITY INVOKER, STRICT PRIVILEGES)
+-- =============================================================================
+
+create function public.marketing_reserve_ai_budget(
+  p_provider_key text,
+  p_feature_area text,
+  p_model_name text,
+  p_estimated_cost_pence integer,
+  p_workflow_daily_cap_pence integer default null,
+  p_is_essential boolean default false
+)
+returns table (allowed boolean, reservation_id uuid, reason text)
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_daily_cap integer;
+  v_monthly_cap integer;
+  v_daily_spend integer;
+  v_monthly_spend integer;
+  v_workflow_spend integer;
+  v_res_id uuid;
+  v_utc_day_start timestamptz := (date_trunc('day', now() at time zone 'utc') at time zone 'utc');
+  v_utc_month_start timestamptz := (date_trunc('month', now() at time zone 'utc') at time zone 'utc');
+begin
+  if p_provider_key is null or btrim(p_provider_key) = '' then
+    return query select false, null::uuid, 'Invalid provider_key.';
+    return;
+  end if;
+
+  if p_feature_area is null or btrim(p_feature_area) = '' then
+    return query select false, null::uuid, 'Invalid feature_area.';
+    return;
+  end if;
+
+  if p_model_name is null or btrim(p_model_name) = '' then
+    return query select false, null::uuid, 'Invalid model_name.';
+    return;
+  end if;
+
+  if p_estimated_cost_pence is null or p_estimated_cost_pence < 0 then
+    return query select false, null::uuid, 'Estimated cost must be a non-negative integer.';
+    return;
+  end if;
+
+  if p_workflow_daily_cap_pence is not null and p_workflow_daily_cap_pence < 0 then
+    return query select false, null::uuid, 'Workflow daily cap cannot be negative.';
+    return;
+  end if;
+
+  if p_is_essential is null then
+    return query select false, null::uuid, 'p_is_essential cannot be null.';
+    return;
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext('marketing_ai_budget'));
+
+  select ai_max_daily_spend_pence, ai_max_monthly_spend_pence
+  into v_daily_cap, v_monthly_cap
+  from public.marketing_settings
+  where singleton_key = 'default';
+
+  if not found then
+    return query select false, null::uuid, 'Marketing settings unavailable; failing closed.';
+    return;
+  end if;
+
+  select coalesce(sum(estimated_cost_pence), 0) into v_daily_spend
+  from public.marketing_api_usage
+  where reservation_status in ('reserved', 'settled')
+    and occurred_at >= v_utc_day_start;
+
+  select coalesce(sum(estimated_cost_pence), 0) into v_monthly_spend
+  from public.marketing_api_usage
+  where reservation_status in ('reserved', 'settled')
+    and occurred_at >= v_utc_month_start;
+
+  if v_monthly_spend + p_estimated_cost_pence > v_monthly_cap then
+    return query select false, null::uuid, 'Monthly AI spend cap reached.';
+    return;
+  end if;
+
+  if v_daily_spend + p_estimated_cost_pence > v_daily_cap then
+    return query select false, null::uuid, 'Daily AI spend cap reached.';
+    return;
+  end if;
+
+  if not p_is_essential and p_workflow_daily_cap_pence is not null then
+    select coalesce(sum(estimated_cost_pence), 0) into v_workflow_spend
+    from public.marketing_api_usage
+    where feature_area = p_feature_area
+      and reservation_status in ('reserved', 'settled')
+      and occurred_at >= v_utc_day_start;
+
+    if v_workflow_spend + p_estimated_cost_pence > p_workflow_daily_cap_pence then
+      return query select false, null::uuid, 'Workflow daily budget cap reached.';
+      return;
+    end if;
+  end if;
+
+  insert into public.marketing_api_usage (
+    provider_key, feature_area, model_name, request_count, estimated_cost_pence,
+    reservation_status, metadata
+  ) values (
+    btrim(p_provider_key), btrim(p_feature_area), btrim(p_model_name), 1, p_estimated_cost_pence,
+    'reserved', jsonb_build_object('reservation', true)
+  )
+  returning id into v_res_id;
+
+  return query select true, v_res_id, 'Reserved'::text;
+end;
+$$;
+
+revoke all on function public.marketing_reserve_ai_budget(text, text, text, integer, integer, boolean) from public;
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'anon') then
+    revoke all on function public.marketing_set_updated_at() from anon;
+    revoke all on function public.marketing_validate_job_transition() from anon;
+    revoke all on function public.marketing_reserve_ai_budget(text, text, text, integer, integer, boolean) from anon;
+  end if;
+  if exists (select 1 from pg_roles where rolname = 'authenticated') then
+    revoke all on function public.marketing_set_updated_at() from authenticated;
+    revoke all on function public.marketing_validate_job_transition() from authenticated;
+    revoke all on function public.marketing_reserve_ai_budget(text, text, text, integer, integer, boolean) from authenticated;
+  end if;
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    grant execute on function public.marketing_set_updated_at() to service_role;
+    grant execute on function public.marketing_validate_job_transition() to service_role;
+    grant execute on function public.marketing_reserve_ai_budget(text, text, text, integer, integer, boolean) to service_role;
+  end if;
+end $$;
+
+-- =============================================================================
+-- 15. POST-CREATION VERIFICATION (TABLES, RLS, TRIGGERS, FUNCTIONS)
 -- =============================================================================
 
 do $$
+declare
+  tbl_count integer;
+  rls_count integer;
+  pol_count integer;
+  trg_count integer;
+  fn_count integer;
 begin
-  if not exists (
-    select 1 from pg_proc p
-    join pg_namespace n on n.oid = p.pronamespace
-    where n.nspname = 'public' and p.proname = 'marketing_reserve_ai_budget'
-  ) then
-    create function public.marketing_reserve_ai_budget(
-      p_provider_key text,
-      p_feature_area text,
-      p_model_name text,
-      p_estimated_cost_pence integer,
-      p_workflow_daily_cap_pence integer default null,
-      p_is_essential boolean default false
-    )
-    returns table (allowed boolean, reservation_id uuid, reason text)
-    language plpgsql
-    security invoker
-    set search_path = public
-    as $fn$
-    declare
-      v_daily_cap integer;
-      v_monthly_cap integer;
-      v_daily_spend integer;
-      v_monthly_spend integer;
-      v_workflow_spend integer;
-      v_res_id uuid;
-    begin
-      if p_estimated_cost_pence < 0 then
-        return query select false, null::uuid, 'Estimated cost cannot be negative.';
-        return;
-      end if;
+  select count(*) into tbl_count
+  from pg_class c
+  join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = 'public' and c.relname like 'marketing\_%' escape '\' and c.relkind = 'r';
+  if tbl_count <> 44 then
+    raise exception 'Post-check failed: expected 44 marketing_* base tables, found %.', tbl_count;
+  end if;
 
-      perform pg_advisory_xact_lock(hashtext('marketing_ai_budget'));
+  select count(*) into rls_count
+  from pg_tables
+  where schemaname = 'public' and tablename like 'marketing\_%' escape '\' and rowsecurity = true;
+  if rls_count <> 44 then
+    raise exception 'Post-check failed: expected 44 RLS-enabled marketing_* tables, found %.', rls_count;
+  end if;
 
-      select ai_max_daily_spend_pence, ai_max_monthly_spend_pence
-      into v_daily_cap, v_monthly_cap
-      from public.marketing_settings
-      where singleton_key = 'default';
+  select count(*) into pol_count
+  from pg_policies
+  where schemaname = 'public'
+    and tablename like 'marketing\_%' escape '\'
+    and policyname = 'Admins only'
+    and cmd = 'ALL'
+    and permissive = 'PERMISSIVE'
+    and qual = 'is_admin()'
+    and with_check = 'is_admin()';
+  if pol_count <> 44 then
+    raise exception 'Post-check failed: expected 44 verified "Admins only" policies, found %.', pol_count;
+  end if;
 
-      if not found then
-        return query select false, null::uuid, 'Marketing settings unavailable; failing closed.';
-        return;
-      end if;
+  select count(*) into trg_count
+  from pg_trigger t
+  join pg_class c on c.oid = t.tgrelid
+  join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = 'public'
+    and t.tgname like 'trg\_marketing\_%\_updated\_at' escape '\'
+    and t.tgenabled = 'O'
+    and (t.tgtype & 1) = 1
+    and (t.tgtype & 2) = 2
+    and (t.tgtype & 16) = 16
+    and t.tgqual is null;
+  if trg_count <> 15 then
+    raise exception 'Post-check failed: expected 15 verified BEFORE UPDATE FOR EACH ROW triggers, found %.', trg_count;
+  end if;
 
-      select coalesce(sum(estimated_cost_pence), 0) into v_daily_spend
-      from public.marketing_api_usage
-      where occurred_at >= date_trunc('day', now() at time zone 'utc');
-
-      select coalesce(sum(estimated_cost_pence), 0) into v_monthly_spend
-      from public.marketing_api_usage
-      where occurred_at >= date_trunc('month', now() at time zone 'utc');
-
-      if v_monthly_spend + p_estimated_cost_pence > v_monthly_cap then
-        return query select false, null::uuid, 'Monthly AI spend cap reached.';
-        return;
-      end if;
-
-      if v_daily_spend + p_estimated_cost_pence > v_daily_cap then
-        return query select false, null::uuid, 'Daily AI spend cap reached.';
-        return;
-      end if;
-
-      if not p_is_essential and p_workflow_daily_cap_pence is not null then
-        select coalesce(sum(estimated_cost_pence), 0) into v_workflow_spend
-        from public.marketing_api_usage
-        where feature_area = p_feature_area
-          and occurred_at >= date_trunc('day', now() at time zone 'utc');
-
-        if v_workflow_spend + p_estimated_cost_pence > p_workflow_daily_cap_pence then
-          return query select false, null::uuid, 'Workflow daily budget cap reached.';
-          return;
-        end if;
-      end if;
-
-      insert into public.marketing_api_usage (
-        provider_key, feature_area, model_name, request_count, estimated_cost_pence,
-        metadata
-      ) values (
-        p_provider_key, p_feature_area, p_model_name, 1, p_estimated_cost_pence,
-        jsonb_build_object('reservation', true)
-      )
-      returning id into v_res_id;
-
-      return query select true, v_res_id, 'Reserved'::text;
-    end;
-    $fn$;
-    revoke all on function public.marketing_reserve_ai_budget(text, text, text, integer, integer, boolean) from public;
+  select count(*) into fn_count
+  from pg_proc p
+  join pg_namespace n on n.oid = p.pronamespace
+  where n.nspname = 'public'
+    and p.proname in ('marketing_set_updated_at', 'marketing_validate_job_transition', 'marketing_reserve_ai_budget')
+    and p.prosecdef = false
+    and 'search_path=public' = any(p.proconfig);
+  if fn_count <> 3 then
+    raise exception 'Post-check failed: expected 3 SECURITY INVOKER functions with search_path=public, found %.', fn_count;
   end if;
 end $$;
 

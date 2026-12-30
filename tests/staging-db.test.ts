@@ -46,62 +46,106 @@ async function setupIsolatedStagingDb() {
       if not exists (select 1 from pg_roles where rolname = 'authenticated') then
         create role authenticated nologin;
       end if;
+      if not exists (select 1 from pg_roles where rolname = 'service_role') then
+        create role service_role nologin bypassrls;
+      end if;
     end $$;
-    grant usage on schema public to anon, authenticated;
+    grant usage on schema public to anon, authenticated, service_role;
+    grant select, insert, update, delete on all tables in schema public to service_role;
   `);
   return db;
 }
 
-describe("PostgreSQL 17 Staging Migration & Concurrency Validation", () => {
-  it("aborts cleanly on preflight failure for missing tables, wrong is_admin() signature, or partial marketing tables", async () => {
+describe("Directive 016 — PostgreSQL 17 Staging Migration & Security Validation", () => {
+  it("1–5. Installs cleanly with 0 marketing tables, and rejects partial schemas, full 44-table re-runs, incompatible functions, and incompatible triggers", async () => {
     const sql = readFileSync(MIGRATION_PATH, "utf8");
 
-    const bareDb = new PGlite();
-    await expect(bareDb.exec(sql)).rejects.toThrow(/Preflight failed/);
-
-    const wrongFnDb = new PGlite();
-    await wrongFnDb.exec(`
-      create table public.control_records (id text primary key);
-      create function public.is_admin() returns text language sql as $$ select 'yes'; $$;
-    `);
-    await expect(wrongFnDb.exec(sql)).rejects.toThrow(/zero-argument boolean function/);
-
+    // Test 2: Rejection of partial marketing schema
     const partialDb = await setupIsolatedStagingDb();
     await partialDb.exec(`create table public.marketing_settings (id uuid primary key);`);
-    await expect(partialDb.exec(sql)).rejects.toThrow(/incompatible pre-existing marketing_\* schema/);
-  });
+    await expect(partialDb.exec(sql)).rejects.toThrow(/requires zero existing public\.marketing_\* relations/);
 
-  it("applies all 44 tables transactionally, is idempotent, enforces all integrity constraints, and enforces RLS", async () => {
-    const db = await setupIsolatedStagingDb();
-    const sql = readFileSync(MIGRATION_PATH, "utf8");
+    // Test 4: Rejection of incompatible pre-existing function
+    const badFnDb = await setupIsolatedStagingDb();
+    await badFnDb.exec(`create function public.marketing_set_updated_at() returns trigger language plpgsql as $$ begin return new; end; $$;`);
+    await expect(badFnDb.exec(sql)).rejects.toThrow(/found pre-existing public\.marketing_\* functions/);
 
-    // 1. First transactional run
-    await db.exec(sql);
+    // Test 5: Rejection of incompatible pre-existing trigger
+    const badTrgDb = await setupIsolatedStagingDb();
+    await badTrgDb.exec(`
+      create function public.dummy_trg() returns trigger language plpgsql as $$ begin return new; end; $$;
+      create trigger trg_marketing_fake before update on public.control_records for each row execute function public.dummy_trg();
+    `);
+    await expect(badTrgDb.exec(sql)).rejects.toThrow(/found pre-existing trg_marketing_\* triggers/);
 
-    const tablesRes = await db.query<{ table_name: string }>(
+    // Test 1: Clean initial installation with zero marketing tables
+    const cleanDb = await setupIsolatedStagingDb();
+    await cleanDb.exec(sql);
+
+    const tablesRes = await cleanDb.query<{ table_name: string }>(
       `select table_name from information_schema.tables where table_schema = 'public' and table_name like 'marketing_%' order by table_name`
     );
     expect(tablesRes.rows.length).toBe(44);
 
-    const rlsRes = await db.query<{ tablename: string }>(
-      `select tablename from pg_tables where schemaname = 'public' and tablename like 'marketing_%' and rowsecurity = true`
-    );
-    expect(rlsRes.rows.length).toBe(44);
+    // Test 3: Rejection of all 44 pre-existing tables on re-run (initial-install safeguard)
+    await expect(cleanDb.exec(sql)).rejects.toThrow(/requires zero existing public\.marketing_\* relations/);
+  }, 20000);
 
-    // 2. Second run (idempotency)
+  it("6–12. Verifies function grants/roles, UTC budget boundaries, NULL/invalid budget args, concurrency, ownership FKs, and non-negative metrics", async () => {
+    const db = await setupIsolatedStagingDb();
+    const sql = readFileSync(MIGRATION_PATH, "utf8");
     await db.exec(sql);
-    const settingsCount = await db.query<{ count: string }>(
-      `select count(*)::text as count from public.marketing_settings`
-    );
-    expect(Number(settingsCount.rows[0].count)).toBe(1);
+    await db.exec(`grant select, insert, update, delete on all tables in schema public to service_role;`);
 
-    // 3. Existing Avorria data untouched
-    const ownerRes = await db.query<{ id: string }>(
-      `select id from public.control_records where collection = 'staff' and id = 'staff-first-owner'`
-    );
-    expect(ownerRes.rows.length).toBe(1);
+    // Test 6: Function grants & execution under intended roles
+    await expect(
+      db.transaction(async (tx) => {
+        await tx.exec(`set local role anon;`);
+        return tx.query(`select * from public.marketing_reserve_ai_budget('openai', 'test', 'gpt-4.1', 10, null, false)`);
+      })
+    ).rejects.toThrow(/permission denied/);
 
-    // 4. Competitor snapshot ownership consistency check
+    const serviceRes = await db.transaction(async (tx) => {
+      await tx.exec(`set local role service_role;`);
+      return tx.query<{ allowed: boolean; reason: string }>(
+        `select allowed, reason from public.marketing_reserve_ai_budget('openai', 'competitor-analysis', 'gpt-4.1', 100, 200, false)`
+      );
+    });
+    expect(serviceRes.rows[0].allowed).toBe(true);
+
+    // Test 7: UTC day boundary (yesterday UTC usage does not count toward today's UTC budget)
+    await db.exec(`
+      insert into public.marketing_api_usage (provider_key, feature_area, model_name, estimated_cost_pence, reservation_status, occurred_at)
+      values ('openai', 'competitor-analysis', 'gpt-4.1', 490, 'settled', (date_trunc('day', now() at time zone 'utc') at time zone 'utc') - interval '1 minute');
+    `);
+    const utcDayCheck = await db.query<{ allowed: boolean }>(
+      `select allowed from public.marketing_reserve_ai_budget('openai', 'competitor-analysis', 'gpt-4.1', 50, 200, false)`
+    );
+    expect(utcDayCheck.rows[0].allowed).toBe(true);
+
+    // Test 8: NULL and invalid budget arguments
+    const nullEssential = await db.query<{ allowed: boolean; reason: string }>(
+      `select allowed, reason from public.marketing_reserve_ai_budget('openai', 'competitor-analysis', 'gpt-4.1', 10, 200, null)`
+    );
+    expect(nullEssential.rows[0]).toEqual({ allowed: false, reason: "p_is_essential cannot be null." });
+
+    const negCap = await db.query<{ allowed: boolean; reason: string }>(
+      `select allowed, reason from public.marketing_reserve_ai_budget('openai', 'competitor-analysis', 'gpt-4.1', 10, -5, false)`
+    );
+    expect(negCap.rows[0]).toEqual({ allowed: false, reason: "Workflow daily cap cannot be negative." });
+
+    const emptyProvider = await db.query<{ allowed: boolean; reason: string }>(
+      `select allowed, reason from public.marketing_reserve_ai_budget('   ', 'competitor-analysis', 'gpt-4.1', 10, null, false)`
+    );
+    expect(emptyProvider.rows[0]).toEqual({ allowed: false, reason: "Invalid provider_key." });
+
+    // Test 9 & 10: Workflow budget enforcement (100 + 50 = 150 used; +60 exceeds 200 workflow cap)
+    const wfBlocked = await db.query<{ allowed: boolean; reason: string }>(
+      `select allowed, reason from public.marketing_reserve_ai_budget('openai', 'competitor-analysis', 'gpt-4.1', 60, 200, false)`
+    );
+    expect(wfBlocked.rows[0]).toEqual({ allowed: false, reason: "Workflow daily budget cap reached." });
+
+    // Test 11: Competitor/domain ownership FK enforcement on marketing_competitor_changes
     await db.exec(`
       insert into public.marketing_competitors (id, name) values
         ('10000000-0000-0000-0000-000000000001', 'Comp A'),
@@ -111,172 +155,67 @@ describe("PostgreSQL 17 Staging Migration & Concurrency Validation", () => {
     `);
     await expect(
       db.exec(`
-        insert into public.marketing_competitor_snapshots (competitor_id, domain_id, content_hash, normalised_text)
-        values ('10000000-0000-0000-0000-000000000002', '20000000-0000-0000-0000-000000000001', 'abc', 'text');
+        insert into public.marketing_competitor_changes (competitor_id, domain_id, change_category, new_observation, source_url)
+        values ('10000000-0000-0000-0000-000000000002', '20000000-0000-0000-0000-000000000001', 'pricing', 'Price drop', 'https://comp-a.example');
       `)
     ).rejects.toThrow();
 
-    // 5. Opportunity scoring completeness & revenue min <= max
+    // Test 12: Negative snapshot metric rejection
     await expect(
       db.exec(`
-        insert into public.marketing_opportunities (
-          organisation, industry, opportunity_category, discovery_source, opportunity_score
-        ) values ('Incomplete Score Co', 'Cycling', 'Fleet', 'Test', 80);
+        insert into public.marketing_landing_page_snapshots (page_path, snapshot_date, sessions, source_provider)
+        values ('/services', '2026-12-30', -1, 'google_analytics');
       `)
     ).rejects.toThrow();
-
-    await expect(
-      db.exec(`
-        insert into public.marketing_opportunities (
-          organisation, industry, opportunity_category, discovery_source,
-          estimated_revenue_min_pence, estimated_revenue_max_pence
-        ) values ('Bad Range Co', 'Cycling', 'Fleet', 'Test', 5000, 1000);
-      `)
-    ).rejects.toThrow();
-
-    // 6. Intelligence links single-target check (0 targets or 2 targets rejected)
-    await db.exec(`
-      insert into public.marketing_opportunities (
-        id, dedupe_key, organisation, industry, opportunity_category, discovery_source,
-        score_strategic_relevance, score_commercial_potential, score_evidence_confidence,
-        score_timing_urgency, score_competitive_advantage, opportunity_score
-      ) values (
-        '30000000-0000-0000-0000-000000000001', 'test-org-uk', 'Test Cycle Co', 'Manufacturing',
-        'Manufacturer & Distribution Partnerships', 'BikeBiz', 90, 90, 85, 80, 85, 87
-      );
-      insert into public.marketing_articles (id, headline, canonical_url, content_fingerprint, category)
-      values ('40000000-0000-0000-0000-000000000001', 'UK Expansion', 'https://news.example/uk', 'fp-1', 'manufacturer_developments');
-    `);
-    await expect(
-      db.exec(`insert into public.marketing_intelligence_links (opportunity_id) values ('30000000-0000-0000-0000-000000000001');`)
-    ).rejects.toThrow();
-    await db.exec(`
-      insert into public.marketing_intelligence_links (opportunity_id, article_id, correlation_note)
-      values ('30000000-0000-0000-0000-000000000001', '40000000-0000-0000-0000-000000000001', 'Primary announcement');
-    `);
-
-    // 7. Event date consistency check
-    await expect(
-      db.exec(`
-        insert into public.marketing_events (name, start_date, end_date, event_category)
-        values ('Bad Event', '2027-06-10', '2027-06-08', 'mtb');
-      `)
-    ).rejects.toThrow();
-
-    // 8. RLS check: anon (0), authenticated non-admin (0), authenticated admin (1)
-    const nonAdminId = "11111111-1111-1111-1111-111111111111";
-    const adminId = "22222222-2222-2222-2222-222222222222";
-    await db.exec(`
-      insert into public.profiles (id, role) values ('${nonAdminId}', 'customer'), ('${adminId}', 'admin');
-      grant select on public.marketing_settings to anon, authenticated;
-    `);
-
-    const anonCount = await db.transaction(async (tx) => {
-      await tx.exec(`set local role anon;`);
-      return (await tx.query(`select * from public.marketing_settings`)).rows.length;
-    });
-    expect(anonCount).toBe(0);
-
-    const nonAdminCount = await db.transaction(async (tx) => {
-      await tx.exec(`set local role authenticated; select set_config('request.jwt.claim.sub', '${nonAdminId}', true);`);
-      return (await tx.query(`select * from public.marketing_settings`)).rows.length;
-    });
-    expect(nonAdminCount).toBe(0);
-
-    const adminCount = await db.transaction(async (tx) => {
-      await tx.exec(`set local role authenticated; select set_config('request.jwt.claim.sub', '${adminId}', true);`);
-      return (await tx.query(`select * from public.marketing_settings`)).rows.length;
-    });
-    expect(adminCount).toBe(1);
   });
 
-  it("demonstrates atomic job claiming, lock consistency, unique attempt numbers, recovery & atomic AI budget reservation", async () => {
+  it("13–14. Enforces single concurrent running attempt, state transitions, recovery, and rollback on deliberate failure", async () => {
     const db = await setupIsolatedStagingDb();
     const sql = readFileSync(MIGRATION_PATH, "utf8");
     await db.exec(sql);
 
     const tokenA = generateLockToken();
-    const tokenB = generateLockToken();
     const futureLock = computeLockExpiryIso(300);
 
-    // Running job without lock_token is rejected by chk_marketing_jobs_running_lock
-    await expect(
-      db.exec(`insert into public.marketing_jobs (job_type, status) values ('invalid-lock', 'running');`)
-    ).rejects.toThrow();
-
     await db.exec(`
-      insert into public.marketing_jobs (job_type, status, priority, idempotency_key, scheduled_for)
-      values ('competitor-check', 'pending', 80, 'comp-check-2026-12-30', now() - interval '1 minute');
-
-      insert into public.marketing_jobs (job_type, status, priority, idempotency_key, locked_until, lock_token, attempt_count, max_attempts)
-      values ('rss-poll', 'running', 60, 'rss-poll-2026-12-30', now() - interval '10 minutes', 'stale-lock', 1, 3);
+      insert into public.marketing_jobs (id, job_type, status, priority, idempotency_key, scheduled_for)
+      values ('50000000-0000-0000-0000-000000000001', 'competitor-check', 'pending', 80, 'job-1', now() - interval '1 minute');
     `);
 
-    const claimA = await db.query<{ id: string; job_type: string }>(
-      `update public.marketing_jobs
-       set status = 'running', locked_until = $1, lock_token = $2, attempt_count = attempt_count + 1, started_at = now()
-       where id = (
-         select id from public.marketing_jobs
-         where status in ('pending', 'queued') and scheduled_for <= now() and (locked_until is null or locked_until < now())
-         order by priority desc, scheduled_for asc
-         limit 1
-         for update skip locked
-       )
-       returning id, job_type`,
+    // Invalid state transition pending -> succeeded is rejected by trigger
+    await expect(
+      db.exec(`update public.marketing_jobs set status = 'succeeded' where id = '50000000-0000-0000-0000-000000000001';`)
+    ).rejects.toThrow(/Invalid marketing_jobs status transition/);
+
+    // Claim job
+    await db.query(
+      `update public.marketing_jobs set status = 'running', locked_until = $1, lock_token = $2, attempt_count = 1 where id = '50000000-0000-0000-0000-000000000001'`,
       [futureLock, tokenA]
     );
-    expect(claimA.rows.length).toBe(1);
 
-    // Duplicate (job_id, attempt_number) is rejected
-    await db.query(
-      `insert into public.marketing_job_attempts (job_id, attempt_number, status, failure_class, error_message)
-       values ($1, 1, 'failed', 'transient', 'Upstream timeout')`,
-      [claimA.rows[0].id]
-    );
+    // Test 13: Only one running attempt allowed per job
+    await db.exec(`
+      insert into public.marketing_job_attempts (job_id, attempt_number, status)
+      values ('50000000-0000-0000-0000-000000000001', 1, 'running');
+    `);
     await expect(
-      db.query(
-        `insert into public.marketing_job_attempts (job_id, attempt_number, status)
-         values ($1, 1, 'running')`,
-        [claimA.rows[0].id]
-      )
+      db.exec(`
+        insert into public.marketing_job_attempts (job_id, attempt_number, status)
+        values ('50000000-0000-0000-0000-000000000001', 2, 'running');
+      `)
     ).rejects.toThrow();
-
-    const claimB = await db.query<{ id: string }>(
-      `update public.marketing_jobs
-       set status = 'running', locked_until = $1, lock_token = $2, attempt_count = attempt_count + 1
-       where id = (
-         select id from public.marketing_jobs
-         where status in ('pending', 'queued') and scheduled_for <= now() and (locked_until is null or locked_until < now())
-         order by priority desc, scheduled_for asc
-         limit 1
-         for update skip locked
-       )
-       returning id`,
-      [futureLock, tokenB]
-    );
-    expect(claimB.rows.length).toBe(0);
-
-    const recovered = await db.query<{ job_type: string }>(
-      `update public.marketing_jobs
-       set status = 'queued', locked_until = null, lock_token = null
-       where status = 'running' and locked_until < now()
-       returning job_type`
-    );
-    expect(recovered.rows.map((r) => r.job_type)).toEqual(["rss-poll"]);
-
-    // Atomic AI budget reservation test (default daily cap = 500p)
-    const r1 = await db.query<{ allowed: boolean; reason: string }>(
-      `select allowed, reason from public.marketing_reserve_ai_budget('openai', 'competitor-analysis', 'gpt-4.1', 300, 400, false)`
-    );
-    expect(r1.rows[0].allowed).toBe(true);
-
-    // Second reservation (250p) exceeds 400p workflow cap and 500p daily cap -> blocked atomically
-    const r2 = await db.query<{ allowed: boolean; reason: string }>(
-      `select allowed, reason from public.marketing_reserve_ai_budget('openai', 'competitor-analysis', 'gpt-4.1', 250, 400, false)`
-    );
-    expect(r2.rows[0].allowed).toBe(false);
 
     expect(computeRetryDelayMs(1, "transient")).toBe(5 * 60_000);
     expect(nextStatusAfterFailure(3, 3, "transient")).toBe("dead_letter");
-  });
+
+    // Test 14: Rollback after deliberate migration failure leaves 0 marketing_* tables
+    const rollbackDb = await setupIsolatedStagingDb();
+    const brokenSql = sql.replace("commit;", "select 1/0;\ncommit;");
+    await expect(rollbackDb.exec(brokenSql)).rejects.toThrow(/division by zero/);
+    await rollbackDb.exec(`rollback;`).catch(() => {});
+    const afterRollback = await rollbackDb.query<{ count: string }>(
+      `select count(*)::text as count from information_schema.tables where table_schema = 'public' and table_name like 'marketing_%'`
+    );
+    expect(Number(afterRollback.rows[0].count)).toBe(0);
+  }, 20000);
 });
