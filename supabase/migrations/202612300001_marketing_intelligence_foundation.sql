@@ -1244,7 +1244,8 @@ begin
         estimated_cost_pence = 0,
         input_tokens = 0,
         output_tokens = 0,
-        settled_at = now()
+        settled_at = now(),
+        metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object('api_failed', true)
     where id = p_reservation_id;
   end if;
 
@@ -1252,46 +1253,203 @@ begin
 end;
 $$;
 
+create function public.marketing_mark_ai_api_success(
+  p_reservation_id uuid,
+  p_actual_cost_pence integer default null,
+  p_input_tokens integer default null,
+  p_output_tokens integer default null,
+  p_diagnostics jsonb default '{}'::jsonb
+)
+returns table (marked boolean, reason text)
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_row public.marketing_api_usage%rowtype;
+begin
+  if p_reservation_id is null then
+    return query select false, 'Invalid reservation_id.';
+    return;
+  end if;
+
+  if (p_actual_cost_pence is not null and p_actual_cost_pence < 0)
+     or (p_input_tokens is not null and p_input_tokens < 0)
+     or (p_output_tokens is not null and p_output_tokens < 0) then
+    return query select false, 'Diagnostic cost and token counts cannot be negative.';
+    return;
+  end if;
+
+  if p_diagnostics is null or jsonb_typeof(p_diagnostics) <> 'object' then
+    return query select false, 'Diagnostics must be a JSON object.';
+    return;
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext('marketing_ai_budget'));
+
+  select * into v_row
+  from public.marketing_api_usage
+  where id = p_reservation_id
+  for update;
+
+  if not found then
+    return query select false, 'Reservation not found.';
+    return;
+  end if;
+
+  if v_row.reservation_status <> 'reserved' then
+    return query select false, format('Reservation is not active (status: %s).', v_row.reservation_status);
+    return;
+  end if;
+
+  -- Idempotent marker: preserves api_succeeded_at on repeated calls
+  update public.marketing_api_usage
+  set metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object(
+    'api_succeeded', true,
+    'api_succeeded_at', coalesce(metadata->>'api_succeeded_at', to_char(now() at time zone 'utc', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')),
+    'diagnostic_actual_cost_pence', coalesce(p_actual_cost_pence, (metadata->>'diagnostic_actual_cost_pence')::integer),
+    'diagnostic_input_tokens', coalesce(p_input_tokens, (metadata->>'diagnostic_input_tokens')::integer),
+    'diagnostic_output_tokens', coalesce(p_output_tokens, (metadata->>'diagnostic_output_tokens')::integer),
+    'diagnostics', p_diagnostics
+  )
+  where id = p_reservation_id;
+
+  return query select true, 'Marked'::text;
+end;
+$$;
+
+create function public.marketing_recover_ai_reservation(
+  p_reservation_id uuid,
+  p_actual_cost_pence integer,
+  p_input_tokens integer default 0,
+  p_output_tokens integer default 0,
+  p_recovery_reason text default 'Recovered confirmed API success after failed settlement'
+)
+returns table (recovered boolean, reason text)
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_row public.marketing_api_usage%rowtype;
+begin
+  if p_reservation_id is null then
+    return query select false, 'Invalid reservation_id.';
+    return;
+  end if;
+
+  if p_actual_cost_pence is null or p_actual_cost_pence < 0
+     or p_input_tokens is null or p_input_tokens < 0
+     or p_output_tokens is null or p_output_tokens < 0 then
+    return query select false, 'Actual cost and token counts must be non-negative integers.';
+    return;
+  end if;
+
+  if p_recovery_reason is null or btrim(p_recovery_reason) = '' or char_length(p_recovery_reason) > 500 then
+    return query select false, 'Recovery reason must be a non-blank string up to 500 characters.';
+    return;
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext('marketing_ai_budget'));
+
+  select * into v_row
+  from public.marketing_api_usage
+  where id = p_reservation_id
+  for update;
+
+  if not found then
+    return query select false, 'Reservation not found.';
+    return;
+  end if;
+
+  if v_row.reservation_status <> 'reserved' then
+    return query select false, format('Reservation already finalized with status: %s', v_row.reservation_status);
+    return;
+  end if;
+
+  if coalesce((v_row.metadata->>'api_succeeded')::boolean, false) is not true then
+    return query select false, 'Cannot recover: verified api_succeeded marker is missing.';
+    return;
+  end if;
+
+  if v_row.expires_at is not null and v_row.expires_at > now() then
+    return query select false, 'Reservation has not expired; use normal settlement.';
+    return;
+  end if;
+
+  update public.marketing_api_usage
+  set reservation_status = 'settled',
+      estimated_cost_pence = p_actual_cost_pence,
+      input_tokens = p_input_tokens,
+      output_tokens = p_output_tokens,
+      settled_at = now(),
+      reconciled_at = now(),
+      reconciliation_reason = btrim(p_recovery_reason),
+      metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object('recovered', true)
+  where id = p_reservation_id;
+
+  return query select true, 'Recovered'::text;
+end;
+$$;
+
 create function public.marketing_reconcile_expired_ai_reservations(
   p_grace_seconds integer default 60
 )
-returns table (reconciled_count integer, preserved_ambiguous_count integer)
+returns table (reconciled_count integer, preserved_ambiguous_count integer, preserved_unknown_count integer)
 language plpgsql
 security invoker
 set search_path = public
 as $$
 declare
   v_reconciled integer := 0;
-  v_preserved integer := 0;
+  v_preserved_ambiguous integer := 0;
+  v_preserved_unknown integer := 0;
 begin
   if p_grace_seconds is null or p_grace_seconds < 0 then
-    raise exception 'p_grace_seconds must be non-negative.';
+    raise exception 'p_grace_seconds must be a non-negative integer.';
   end if;
 
   perform pg_advisory_xact_lock(hashtext('marketing_ai_budget'));
 
   -- Preserve reservations where external API call succeeded but settlement write failed
-  select count(*)::integer into v_preserved
+  select count(*)::integer into v_preserved_ambiguous
   from public.marketing_api_usage
   where reservation_status = 'reserved'
     and expires_at is not null
     and expires_at + make_interval(secs => p_grace_seconds) <= now()
     and coalesce((metadata->>'api_succeeded')::boolean, false) = true;
 
-  with updated as (
+  -- Preserve unknown outcomes (neither api_succeeded nor api_failed confirmed) and record reason
+  with unknown_rows as (
     update public.marketing_api_usage
-    set reservation_status = 'expired_reconciled',
-        reconciled_at = now(),
-        reconciliation_reason = 'Expired past grace period without confirmed API success'
+    set metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object(
+      'ambiguity_reason', 'Expired without confirmed API success or failure; preserved pending manual/owner reconciliation'
+    )
     where reservation_status = 'reserved'
       and expires_at is not null
       and expires_at + make_interval(secs => p_grace_seconds) <= now()
       and coalesce((metadata->>'api_succeeded')::boolean, false) = false
+      and coalesce((metadata->>'api_failed')::boolean, false) = false
+    returning id
+  )
+  select count(*)::integer into v_preserved_unknown from unknown_rows;
+
+  -- Only auto-reconcile confirmed API failures that expired before settlement
+  with updated as (
+    update public.marketing_api_usage
+    set reservation_status = 'expired_reconciled',
+        estimated_cost_pence = 0,
+        reconciled_at = now(),
+        reconciliation_reason = 'Expired past grace period with confirmed API failure'
+    where reservation_status = 'reserved'
+      and expires_at is not null
+      and expires_at + make_interval(secs => p_grace_seconds) <= now()
+      and coalesce((metadata->>'api_failed')::boolean, false) = true
     returning id
   )
   select count(*)::integer into v_reconciled from updated;
 
-  return query select v_reconciled, v_preserved;
+  return query select v_reconciled, v_preserved_ambiguous, v_preserved_unknown;
 end;
 $$;
 
@@ -1370,8 +1528,48 @@ declare
   v_job public.marketing_jobs%rowtype;
   v_next_status text;
 begin
-  if p_outcome not in ('succeeded', 'failed') then
+  if p_job_id is null then
+    return query select false, null::text, 'p_job_id cannot be null.';
+    return;
+  end if;
+
+  if p_worker_id is null or btrim(p_worker_id) = '' or char_length(p_worker_id) > 120 then
+    return query select false, null::text, 'p_worker_id cannot be null, blank, or over 120 chars.';
+    return;
+  end if;
+
+  if p_lock_token is null or btrim(p_lock_token) = '' or char_length(p_lock_token) > 120 then
+    return query select false, null::text, 'p_lock_token cannot be null, blank, or over 120 chars.';
+    return;
+  end if;
+
+  if p_execution_generation is null or p_execution_generation < 1 then
+    return query select false, null::text, 'p_execution_generation must be a positive integer.';
+    return;
+  end if;
+
+  if p_outcome is null or p_outcome not in ('succeeded', 'failed') then
     return query select false, null::text, 'Outcome must be succeeded or failed.';
+    return;
+  end if;
+
+  if p_retry_delay_seconds is null or p_retry_delay_seconds <= 0 then
+    return query select false, null::text, 'p_retry_delay_seconds must be a positive integer.';
+    return;
+  end if;
+
+  if p_outcome = 'failed' and (p_failure_class is null or p_failure_class not in ('transient', 'rate_limit', 'auth', 'permanent', 'budget_cap')) then
+    return query select false, null::text, 'Valid failure_class is required when outcome is failed.';
+    return;
+  end if;
+
+  if p_error_message is not null and char_length(p_error_message) > 2000 then
+    return query select false, null::text, 'p_error_message exceeds 2000 characters.';
+    return;
+  end if;
+
+  if p_result is not null and jsonb_typeof(p_result) not in ('object', 'array') then
+    return query select false, null::text, 'p_result must be a JSON object or array.';
     return;
   end if;
 
@@ -1415,7 +1613,8 @@ begin
     if p_failure_class in ('permanent', 'auth') or v_job.attempt_count >= v_job.max_attempts then
       v_next_status := 'dead_letter';
     else
-      v_next_status := 'failed';
+      -- Retryable failure returns to queued with scheduled_for retry delay
+      v_next_status := 'queued';
     end if;
 
     update public.marketing_jobs
@@ -1425,7 +1624,7 @@ begin
         worker_id = null,
         failure_class = p_failure_class,
         last_error = p_error_message,
-        scheduled_for = case when v_next_status = 'failed' then now() + make_interval(secs => greatest(1, p_retry_delay_seconds)) else scheduled_for end,
+        scheduled_for = case when v_next_status = 'queued' then now() + make_interval(secs => p_retry_delay_seconds) else scheduled_for end,
         finished_at = case when v_next_status = 'dead_letter' then now() else null end
     where id = p_job_id;
 
@@ -1499,6 +1698,8 @@ revoke all on function public.marketing_set_updated_at() from public, anon, auth
 revoke all on function public.marketing_validate_job_transition() from public, anon, authenticated;
 revoke all on function public.marketing_reserve_ai_budget(text, text, text, integer, integer, boolean) from public, anon, authenticated;
 revoke all on function public.marketing_settle_ai_budget(uuid, integer, integer, integer, text) from public, anon, authenticated;
+revoke all on function public.marketing_mark_ai_api_success(uuid, integer, integer, integer, jsonb) from public, anon, authenticated;
+revoke all on function public.marketing_recover_ai_reservation(uuid, integer, integer, integer, text) from public, anon, authenticated;
 revoke all on function public.marketing_reconcile_expired_ai_reservations(integer) from public, anon, authenticated;
 revoke all on function public.marketing_claim_next_job(text, integer) from public, anon, authenticated;
 revoke all on function public.marketing_complete_job(uuid, text, text, bigint, text, text, text, jsonb, integer) from public, anon, authenticated;
@@ -1508,6 +1709,8 @@ grant execute on function public.marketing_set_updated_at() to service_role;
 grant execute on function public.marketing_validate_job_transition() to service_role;
 grant execute on function public.marketing_reserve_ai_budget(text, text, text, integer, integer, boolean) to service_role;
 grant execute on function public.marketing_settle_ai_budget(uuid, integer, integer, integer, text) to service_role;
+grant execute on function public.marketing_mark_ai_api_success(uuid, integer, integer, integer, jsonb) to service_role;
+grant execute on function public.marketing_recover_ai_reservation(uuid, integer, integer, integer, text) to service_role;
 grant execute on function public.marketing_reconcile_expired_ai_reservations(integer) to service_role;
 grant execute on function public.marketing_claim_next_job(text, integer) to service_role;
 grant execute on function public.marketing_complete_job(uuid, text, text, bigint, text, text, text, jsonb, integer) to service_role;
@@ -1595,8 +1798,8 @@ begin
     and p.proname like 'marketing\_%' escape '\'
     and p.prosecdef = false
     and 'search_path=public' = any(p.proconfig);
-  if fn_count <> 8 then
-    raise exception 'Post-check failed: expected 8 SECURITY INVOKER functions with search_path=public, found %.', fn_count;
+  if fn_count <> 10 then
+    raise exception 'Post-check failed: expected 10 SECURITY INVOKER functions with search_path=public, found %.', fn_count;
   end if;
 
   for fn_rec in

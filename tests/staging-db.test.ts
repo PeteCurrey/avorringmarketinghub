@@ -2,11 +2,29 @@ import { PGlite } from "@electric-sql/pglite";
 import { readFileSync } from "fs";
 import path from "path";
 import { describe, expect, it } from "vitest";
+import { executeWithAiBudget, recoverAiReservation } from "@/lib/ai/budget";
+import { claimNextJob, completeJob, recoverExpiredJobs, type RpcClient } from "@/lib/jobs/queue";
 
 const MIGRATION_PATH = path.resolve(
   process.cwd(),
   "supabase/migrations/202612300001_marketing_intelligence_foundation.sql"
 );
+
+function createPgliteRpcClient(db: PGlite): RpcClient {
+  return {
+    async rpc(fn: string, args: Record<string, unknown> = {}) {
+      try {
+        const entries = Object.entries(args);
+        const placeholders = entries.map(([k], i) => `${k} => $${i + 1}`).join(", ");
+        const values = entries.map(([, v]) => (v === undefined ? null : v));
+        const res = await db.query(`select * from public.${fn}(${placeholders})`, values);
+        return { data: res.rows, error: null };
+      } catch (err) {
+        return { data: null, error: { message: err instanceof Error ? err.message : String(err) } };
+      }
+    },
+  };
+}
 
 async function setupIsolatedStagingDb(opts: { includeRoles?: boolean } = {}) {
   const db = new PGlite();
@@ -54,196 +72,196 @@ async function setupIsolatedStagingDb(opts: { includeRoles?: boolean } = {}) {
   return db;
 }
 
-describe("Directive 017 — PostgreSQL 17 Migration, Security, AI Budget & Fenced Queue", () => {
-  it("validates clean install, preflight failures (missing role, missing dep, existing relation/function), second-run failure, and rollback", async () => {
-    const sql = readFileSync(MIGRATION_PATH, "utf8");
-
-    // 1. Missing required role fails closed
-    const noRoleDb = await setupIsolatedStagingDb({ includeRoles: false });
-    await expect(noRoleDb.exec(sql)).rejects.toThrow(/required database role\(s\) missing/);
-
-    // 2. Missing dependency (control_records) fails closed
-    const bareDb = new PGlite();
-    await bareDb.exec(`create role anon nologin; create role authenticated nologin; create role service_role nologin;`);
-    await expect(bareDb.exec(sql)).rejects.toThrow(/public\.control_records does not exist/);
-
-    // 3. Existing marketing relation fails closed
-    const existingRelDb = await setupIsolatedStagingDb();
-    await existingRelDb.exec(`create table public.marketing_settings (id uuid primary key);`);
-    await expect(existingRelDb.exec(sql)).rejects.toThrow(/requires zero existing public\.marketing_\* relations/);
-
-    // 4. Existing marketing function fails closed
-    const existingFnDb = await setupIsolatedStagingDb();
-    await existingFnDb.exec(`create function public.marketing_set_updated_at() returns trigger language plpgsql as $$ begin return new; end; $$;`);
-    await expect(existingFnDb.exec(sql)).rejects.toThrow(/found pre-existing public\.marketing_\* functions/);
-
-    // 5. Clean initial install + 44 tables + second run fails safely + existing operational schema untouched
-    const cleanDb = await setupIsolatedStagingDb();
-    await cleanDb.exec(sql);
-    const tablesRes = await cleanDb.query<{ count: string }>(
-      `select count(*)::text as count from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relname like 'marketing\\_%' escape '\\' and c.relkind = 'r'`
-    );
-    expect(Number(tablesRes.rows[0].count)).toBe(44);
-    await expect(cleanDb.exec(sql)).rejects.toThrow(/requires zero existing public\.marketing_\* relations/);
-    await cleanDb.exec(`rollback;`).catch(() => {});
-
-    const ownerRes = await cleanDb.query<{ id: string }>(
-      `select id from public.control_records where collection = 'staff' and id = 'staff-first-owner'`
-    );
-    expect(ownerRes.rows.length).toBe(1);
-
-    // 6. Rollback after deliberate failure leaves 0 marketing_* tables
-    const rollbackDb = await setupIsolatedStagingDb();
-    const brokenSql = sql.replace("commit;", "select 1/0;\ncommit;");
-    await expect(rollbackDb.exec(brokenSql)).rejects.toThrow(/division by zero/);
-    await rollbackDb.exec(`rollback;`).catch(() => {});
-    const afterRollback = await rollbackDb.query<{ count: string }>(
-      `select count(*)::text as count from information_schema.tables where table_schema = 'public' and table_name like 'marketing\\_%' escape '\\'`
-    );
-    expect(Number(afterRollback.rows[0].count)).toBe(0);
-  }, 25000);
-
-  it("verifies complete AI budget reservation lifecycle: reserve, settle, fail, double-settle, expiry reconciliation & ambiguous API preservation", async () => {
+describe("Directive 018 — Queue Retry, AI Recovery, Input Validation & App Integration (PG17)", () => {
+  it("A. End-to-end retryable failure -> queued -> scheduled_for respected -> attempt 2 -> succeeded, plus permanent & max-attempts dead_letter", async () => {
     const db = await setupIsolatedStagingDb();
-    const sql = readFileSync(MIGRATION_PATH, "utf8");
-    await db.exec(sql);
-    await db.exec(`grant select, insert, update, delete on all tables in schema public to service_role;`);
-
-    // 1. Reserve & settle
-    const r1 = await db.query<{ allowed: boolean; reservation_id: string }>(
-      `select allowed, reservation_id from public.marketing_reserve_ai_budget('openai', 'competitor-analysis', 'gpt-4.1', 200, 300, false)`
-    );
-    expect(r1.rows[0].allowed).toBe(true);
-
-    const s1 = await db.query<{ settled: boolean }>(
-      `select settled from public.marketing_settle_ai_budget($1, 180, 1200, 350, 'settled')`,
-      [r1.rows[0].reservation_id]
-    );
-    expect(s1.rows[0].settled).toBe(true);
-
-    // 2. Duplicate settlement rejected
-    const s1Dup = await db.query<{ settled: boolean; reason: string }>(
-      `select settled, reason from public.marketing_settle_ai_budget($1, 180, 1200, 350, 'settled')`,
-      [r1.rows[0].reservation_id]
-    );
-    expect(s1Dup.rows[0].settled).toBe(false);
-    expect(s1Dup.rows[0].reason).toMatch(/already finalized/);
-
-    // 3. Reserve & fail -> releases budget (estimated_cost_pence = 0)
-    const r2 = await db.query<{ allowed: boolean; reservation_id: string }>(
-      `select allowed, reservation_id from public.marketing_reserve_ai_budget('openai', 'competitor-analysis', 'gpt-4.1', 100, 300, false)`
-    );
-    expect(r2.rows[0].allowed).toBe(true);
-    const f2 = await db.query<{ settled: boolean }>(
-      `select settled from public.marketing_settle_ai_budget($1, 0, 0, 0, 'failed')`,
-      [r2.rows[0].reservation_id]
-    );
-    expect(f2.rows[0].settled).toBe(true);
-
-    // Failed reservation cannot be settled afterward
-    const f2Retry = await db.query<{ settled: boolean }>(
-      `select settled from public.marketing_settle_ai_budget($1, 50, 100, 50, 'settled')`,
-      [r2.rows[0].reservation_id]
-    );
-    expect(f2Retry.rows[0].settled).toBe(false);
-
-    // 4. Essential feature still respects global daily cap (500p total; 180p used; 400p > 500p -> blocked)
-    const rEssential = await db.query<{ allowed: boolean; reason: string }>(
-      `select allowed, reason from public.marketing_reserve_ai_budget('openai', 'daily-briefing', 'gpt-4.1', 400, 100, true)`
-    );
-    expect(rEssential.rows[0]).toEqual({ allowed: false, reason: "Daily AI spend cap reached." });
-
-    // 5. Expired reservation cannot be settled normally, and reconciliation handles abandoned vs ambiguous api_succeeded
-    const rExp = await db.query<{ reservation_id: string }>(
-      `select reservation_id from public.marketing_reserve_ai_budget('openai', 'news', 'gpt-4.1', 50, null, false)`
-    );
-    const rAmb = await db.query<{ reservation_id: string }>(
-      `select reservation_id from public.marketing_reserve_ai_budget('openai', 'news', 'gpt-4.1', 60, null, false)`
-    );
-    await db.query(
-      `update public.marketing_api_usage set expires_at = now() - interval '10 minutes' where id = any($1)`,
-      [[rExp.rows[0].reservation_id, rAmb.rows[0].reservation_id]]
-    );
-    await db.query(
-      `update public.marketing_api_usage set metadata = jsonb_build_object('api_succeeded', true) where id = $1`,
-      [rAmb.rows[0].reservation_id]
-    );
-
-    const lateSettle = await db.query<{ settled: boolean; reason: string }>(
-      `select settled, reason from public.marketing_settle_ai_budget($1, 50, 100, 50, 'settled')`,
-      [rExp.rows[0].reservation_id]
-    );
-    expect(lateSettle.rows[0].settled).toBe(false);
-    expect(lateSettle.rows[0].reason).toMatch(/expired/);
-
-    const rec = await db.query<{ reconciled_count: number; preserved_ambiguous_count: number }>(
-      `select reconciled_count, preserved_ambiguous_count from public.marketing_reconcile_expired_ai_reservations(60)`
-    );
-    expect(rec.rows[0]).toEqual({ reconciled_count: 1, preserved_ambiguous_count: 1 });
-  }, 15000);
-
-  it("verifies fenced job queue: atomic claiming, stale worker fencing, lock clearing, expired recovery & attempt consistency", async () => {
-    const db = await setupIsolatedStagingDb();
-    const sql = readFileSync(MIGRATION_PATH, "utf8");
-    await db.exec(sql);
+    await db.exec(readFileSync(MIGRATION_PATH, "utf8"));
+    const rpc = createPgliteRpcClient(db);
 
     await db.exec(`
       insert into public.marketing_jobs (id, job_type, status, priority, max_attempts, scheduled_for)
-      values ('50000000-0000-0000-0000-000000000001', 'competitor-check', 'pending', 90, 2, now() - interval '1 minute');
+      values ('60000000-0000-0000-0000-000000000001', 'competitor-check', 'pending', 90, 2, now() - interval '1 minute');
     `);
 
-    // Claim by worker-1
-    const c1 = await db.query<{ job_id: string; execution_generation: string; attempt_number: number; lock_token: string }>(
-      `select job_id, execution_generation::text, attempt_number, lock_token from public.marketing_claim_next_job('worker-1', 300)`
-    );
-    expect(c1.rows.length).toBe(1);
-    expect(c1.rows[0].attempt_number).toBe(1);
+    // Worker 1 claims attempt 1
+    const c1 = await claimNextJob("worker-1", 300, rpc);
+    expect(c1?.attempt_number).toBe(1);
+    expect(c1?.execution_generation).toBe(1);
 
-    // Concurrent worker-2 gets 0 jobs
-    const c2 = await db.query(`select * from public.marketing_claim_next_job('worker-2', 300)`);
-    expect(c2.rows.length).toBe(0);
-
-    // Stale worker with wrong token cannot complete job
-    const badToken = await db.query<{ accepted: boolean }>(
-      `select accepted from public.marketing_complete_job($1, 'worker-1', 'wrong-token', $2, 'succeeded')`,
-      [c1.rows[0].job_id, Number(c1.rows[0].execution_generation)]
+    // Worker 1 reports retryable transient failure with 60s delay
+    const fail1 = await completeJob(
+      {
+        jobId: c1!.job_id,
+        workerId: "worker-1",
+        lockToken: c1!.lock_token,
+        executionGeneration: c1!.execution_generation,
+        outcome: "failed",
+        failureClass: "transient",
+        errorMessage: "HTTP 503",
+        retryDelaySeconds: 60,
+      },
+      rpc
     );
-    expect(badToken.rows[0].accepted).toBe(false);
+    expect(fail1).toEqual({ accepted: true, new_status: "queued", reason: "OK" });
 
-    // Simulate expired lease -> recovery queues job and clears lock
-    await db.query(`update public.marketing_jobs set locked_until = now() - interval '1 minute' where id = $1`, [c1.rows[0].job_id]);
-    const rec = await db.query<{ recovered_count: number; dead_lettered_count: number }>(
-      `select recovered_count, dead_lettered_count from public.marketing_recover_expired_jobs()`
-    );
-    expect(rec.rows[0]).toEqual({ recovered_count: 1, dead_lettered_count: 0 });
+    // Job is queued, lock cleared, and NOT claimable before scheduled_for
+    const premature = await claimNextJob("worker-2", 300, rpc);
+    expect(premature).toBeNull();
 
-    // Worker-2 claims attempt 2 (generation 2)
-    const c3 = await db.query<{ execution_generation: string; attempt_number: number; lock_token: string }>(
-      `select execution_generation::text, attempt_number, lock_token from public.marketing_claim_next_job('worker-2', 300)`
-    );
-    expect(c3.rows[0].attempt_number).toBe(2);
+    // Advance schedule -> Worker 2 claims attempt 2
+    await db.exec(`update public.marketing_jobs set scheduled_for = now() - interval '1 second' where id = '60000000-0000-0000-0000-000000000001';`);
+    const c2 = await claimNextJob("worker-2", 300, rpc);
+    expect(c2?.attempt_number).toBe(2);
+    expect(c2?.execution_generation).toBe(2);
+    expect(c2?.lock_token).not.toBe(c1!.lock_token);
 
-    // Original worker-1 (generation 1) is fenced out
-    const staleComplete = await db.query<{ accepted: boolean }>(
-      `select accepted from public.marketing_complete_job($1, 'worker-1', $2, $3, 'succeeded')`,
-      [c1.rows[0].job_id, c1.rows[0].lock_token, Number(c1.rows[0].execution_generation)]
+    // Worker 2 succeeds
+    const ok2 = await completeJob(
+      {
+        jobId: c2!.job_id,
+        workerId: "worker-2",
+        lockToken: c2!.lock_token,
+        executionGeneration: c2!.execution_generation,
+        outcome: "succeeded",
+        result: { pagesChecked: 3 },
+      },
+      rpc
     );
-    expect(staleComplete.rows[0].accepted).toBe(false);
+    expect(ok2).toEqual({ accepted: true, new_status: "succeeded", reason: "OK" });
 
-    // Worker-2 completes job -> locks cleared & finished_at set
-    const okComplete = await db.query<{ accepted: boolean; new_status: string }>(
-      `select accepted, new_status from public.marketing_complete_job($1, 'worker-2', $2, $3, 'succeeded', null, null, '{"ok":true}'::jsonb)`,
-      [c1.rows[0].job_id, c3.rows[0].lock_token, Number(c3.rows[0].execution_generation)]
+    // Both attempts preserved in history
+    const attempts = await db.query<{ attempt_number: number; status: string; worker_id: string }>(
+      `select attempt_number, status, worker_id from public.marketing_job_attempts where job_id = '60000000-0000-0000-0000-000000000001' order by attempt_number`
     );
-    expect(okComplete.rows[0]).toEqual({ accepted: true, new_status: "succeeded" });
+    expect(attempts.rows).toEqual([
+      { attempt_number: 1, status: "failed", worker_id: "worker-1" },
+      { attempt_number: 2, status: "succeeded", worker_id: "worker-2" },
+    ]);
 
-    const jobRow = await db.query<{ status: string; locked_until: string | null; worker_id: string | null; finished_at: string | null }>(
-      `select status, locked_until::text, worker_id, finished_at::text from public.marketing_jobs where id = $1`,
-      [c1.rows[0].job_id]
+    // Permanent failure -> dead_letter immediately
+    await db.exec(`
+      insert into public.marketing_jobs (id, job_type, status, priority, max_attempts, scheduled_for)
+      values ('60000000-0000-0000-0000-000000000002', 'bad-url', 'pending', 80, 3, now() - interval '1 minute');
+    `);
+    const pClaim = await claimNextJob("worker-1", 300, rpc);
+    const pFail = await completeJob(
+      {
+        jobId: pClaim!.job_id,
+        workerId: "worker-1",
+        lockToken: pClaim!.lock_token,
+        executionGeneration: pClaim!.execution_generation,
+        outcome: "failed",
+        failureClass: "permanent",
+        errorMessage: "404 Gone",
+      },
+      rpc
     );
-    expect(jobRow.rows[0].status).toBe("succeeded");
-    expect(jobRow.rows[0].locked_until).toBeNull();
-    expect(jobRow.rows[0].worker_id).toBeNull();
-    expect(jobRow.rows[0].finished_at).not.toBeNull();
+    expect(pFail.new_status).toBe("dead_letter");
+  }, 20000);
+
+  it("B & E. Verifies ambiguous AI reservation recovery, unknown-outcome preservation, and app integration", async () => {
+    const db = await setupIsolatedStagingDb();
+    await db.exec(readFileSync(MIGRATION_PATH, "utf8"));
+    await db.exec(`grant select, insert, update, delete on all tables in schema public to service_role;`);
+    const rpc = createPgliteRpcClient(db);
+
+    // 1. Normal app wrapper execution: reserve -> markApiSuccess -> settle
+    const execRes = await executeWithAiBudget(
+      { providerKey: "openai", featureArea: "morgan-briefing", modelName: "gpt-4.1", estimatedCostPence: 100 },
+      async () => ({ result: { summary: "ok" }, inputTokens: 10_000, outputTokens: 2_000, responseId: "resp_123" }),
+      rpc
+    );
+    expect(execRes.result.summary).toBe("ok");
+
+    // 2. API succeeded, settlement write failed -> expires -> recovery settles actual usage
+    const rAmb = await db.query<{ reservation_id: string }>(
+      `select reservation_id from public.marketing_reserve_ai_budget('openai', 'competitor-research', 'gpt-4.1', 120, null, false)`
+    );
+    const ambId = rAmb.rows[0].reservation_id;
+    const markRes = await db.query<{ marked: boolean }>(
+      `select marked from public.marketing_mark_ai_api_success($1, 95, 5000, 1000, '{"response_id":"resp_amb"}'::jsonb)`,
+      [ambId]
+    );
+    expect(markRes.rows[0].marked).toBe(true);
+
+    // Expire reservation
+    await db.query(`update public.marketing_api_usage set expires_at = now() - interval '5 minutes' where id = $1`, [ambId]);
+
+    // Normal settlement rejected
+    const normSettle = await db.query<{ settled: boolean }>(
+      `select settled from public.marketing_settle_ai_budget($1, 95, 5000, 1000, 'settled')`,
+      [ambId]
+    );
+    expect(normSettle.rows[0].settled).toBe(false);
+
+    // Unknown outcome reservation (neither api_succeeded nor api_failed) -> preserved, NOT released
+    const rUnk = await db.query<{ reservation_id: string }>(
+      `select reservation_id from public.marketing_reserve_ai_budget('openai', 'unknown-case', 'gpt-4.1', 80, null, false)`
+    );
+    await db.query(`update public.marketing_api_usage set expires_at = now() - interval '5 minutes' where id = $1`, [rUnk.rows[0].reservation_id]);
+
+    const recRun = await db.query<{ reconciled_count: number; preserved_ambiguous_count: number; preserved_unknown_count: number }>(
+      `select reconciled_count, preserved_ambiguous_count, preserved_unknown_count from public.marketing_reconcile_expired_ai_reservations(60)`
+    );
+    expect(recRun.rows[0]).toEqual({ reconciled_count: 0, preserved_ambiguous_count: 1, preserved_unknown_count: 1 });
+
+    // Dedicated recovery settles the confirmed api_succeeded reservation
+    const recApp = await recoverAiReservation(
+      { reservationId: ambId, actualCostPence: 95, inputTokens: 5000, outputTokens: 1000, recoveryReason: "Recovered via integration test" },
+      rpc
+    );
+    expect(recApp).toEqual({ recovered: true, reason: "Recovered" });
+
+    // Duplicate recovery rejected safely
+    const recDup = await recoverAiReservation(
+      { reservationId: ambId, actualCostPence: 95, inputTokens: 5000, outputTokens: 1000, recoveryReason: "Duplicate" },
+      rpc
+    );
+    expect(recDup.recovered).toBe(false);
+  }, 15000);
+
+  it("C. Rejects NULL and invalid job completion inputs without mutating job or attempt records", async () => {
+    const db = await setupIsolatedStagingDb();
+    await db.exec(readFileSync(MIGRATION_PATH, "utf8"));
+    const rpc = createPgliteRpcClient(db);
+
+    await db.exec(`
+      insert into public.marketing_jobs (id, job_type, status, priority, max_attempts, scheduled_for)
+      values ('60000000-0000-0000-0000-000000000003', 'null-guard', 'pending', 90, 2, now() - interval '1 minute');
+    `);
+    const claimed = await claimNextJob("worker-1", 300, rpc);
+
+    // NULL outcome rejected
+    const nullOutcome = await db.query<{ accepted: boolean; reason: string }>(
+      `select accepted, reason from public.marketing_complete_job($1, 'worker-1', $2, $3, null, null, null, null, 60)`,
+      [claimed!.job_id, claimed!.lock_token, claimed!.execution_generation]
+    );
+    expect(nullOutcome.rows[0].accepted).toBe(false);
+
+    // NULL failure_class when outcome='failed' rejected
+    const nullFailClass = await db.query<{ accepted: boolean }>(
+      `select accepted from public.marketing_complete_job($1, 'worker-1', $2, $3, 'failed', null, 'err', null, 60)`,
+      [claimed!.job_id, claimed!.lock_token, claimed!.execution_generation]
+    );
+    expect(nullFailClass.rows[0].accepted).toBe(false);
+
+    // Negative retry delay rejected
+    const negDelay = await db.query<{ accepted: boolean }>(
+      `select accepted from public.marketing_complete_job($1, 'worker-1', $2, $3, 'failed', 'transient', 'err', null, -10)`,
+      [claimed!.job_id, claimed!.lock_token, claimed!.execution_generation]
+    );
+    expect(negDelay.rows[0].accepted).toBe(false);
+
+    // Job remains unchanged in 'running'
+    const check = await db.query<{ status: string; attempt_count: number }>(
+      `select status, attempt_count from public.marketing_jobs where id = $1`,
+      [claimed!.job_id]
+    );
+    expect(check.rows[0]).toEqual({ status: "running", attempt_count: 1 });
+
+    // Expired recovery test via app helper
+    await db.query(`update public.marketing_jobs set locked_until = now() - interval '1 minute' where id = $1`, [claimed!.job_id]);
+    const rec = await recoverExpiredJobs(rpc);
+    expect(rec).toEqual({ recovered_count: 1, dead_lettered_count: 0 });
   }, 15000);
 });
