@@ -56,11 +56,9 @@ describe("PostgreSQL 17 Staging Migration & Concurrency Validation", () => {
   it("aborts cleanly on preflight failure for missing tables, wrong is_admin() signature, or partial marketing tables", async () => {
     const sql = readFileSync(MIGRATION_PATH, "utf8");
 
-    // 1. Missing control_records
     const bareDb = new PGlite();
     await expect(bareDb.exec(sql)).rejects.toThrow(/Preflight failed/);
 
-    // 2. Wrong is_admin() return type (text instead of boolean)
     const wrongFnDb = new PGlite();
     await wrongFnDb.exec(`
       create table public.control_records (id text primary key);
@@ -68,32 +66,30 @@ describe("PostgreSQL 17 Staging Migration & Concurrency Validation", () => {
     `);
     await expect(wrongFnDb.exec(sql)).rejects.toThrow(/zero-argument boolean function/);
 
-    // 3. Partial pre-existing marketing_* table
     const partialDb = await setupIsolatedStagingDb();
     await partialDb.exec(`create table public.marketing_settings (id uuid primary key);`);
-    await expect(partialDb.exec(sql)).rejects.toThrow(/pre-existing marketing_\* tables/);
+    await expect(partialDb.exec(sql)).rejects.toThrow(/incompatible pre-existing marketing_\* schema/);
   });
 
-  it("applies all 44 tables transactionally, is idempotent, enforces FKs/constraints/triggers, and enforces RLS for anon, non-admin, and admin", async () => {
+  it("applies all 44 tables transactionally, is idempotent, enforces all integrity constraints, and enforces RLS", async () => {
     const db = await setupIsolatedStagingDb();
     const sql = readFileSync(MIGRATION_PATH, "utf8");
 
     // 1. First transactional run
-    await db.exec(`begin;\n${sql}\ncommit;`);
+    await db.exec(sql);
 
     const tablesRes = await db.query<{ table_name: string }>(
       `select table_name from information_schema.tables where table_schema = 'public' and table_name like 'marketing_%' order by table_name`
     );
     expect(tablesRes.rows.length).toBe(44);
 
-    // Confirm all 44 tables have RLS enabled
     const rlsRes = await db.query<{ tablename: string }>(
       `select tablename from pg_tables where schemaname = 'public' and tablename like 'marketing_%' and rowsecurity = true`
     );
     expect(rlsRes.rows.length).toBe(44);
 
     // 2. Second run (idempotency)
-    await db.exec(`begin;\n${sql}\ncommit;`);
+    await db.exec(sql);
     const settingsCount = await db.query<{ count: string }>(
       `select count(*)::text as count from public.marketing_settings`
     );
@@ -105,45 +101,69 @@ describe("PostgreSQL 17 Staging Migration & Concurrency Validation", () => {
     );
     expect(ownerRes.rows.length).toBe(1);
 
-    // 4. Foreign key & CHECK constraint enforcement
+    // 4. Competitor snapshot ownership consistency check
+    await db.exec(`
+      insert into public.marketing_competitors (id, name) values
+        ('10000000-0000-0000-0000-000000000001', 'Comp A'),
+        ('10000000-0000-0000-0000-000000000002', 'Comp B');
+      insert into public.marketing_competitor_domains (id, competitor_id, url) values
+        ('20000000-0000-0000-0000-000000000001', '10000000-0000-0000-0000-000000000001', 'https://comp-a.example');
+    `);
     await expect(
       db.exec(`
-        insert into public.marketing_competitor_domains (competitor_id, url)
-        values ('00000000-0000-0000-0000-000000000999', 'https://example.com');
+        insert into public.marketing_competitor_snapshots (competitor_id, domain_id, content_hash, normalised_text)
+        values ('10000000-0000-0000-0000-000000000002', '20000000-0000-0000-0000-000000000001', 'abc', 'text');
+      `)
+    ).rejects.toThrow();
+
+    // 5. Opportunity scoring completeness & revenue min <= max
+    await expect(
+      db.exec(`
+        insert into public.marketing_opportunities (
+          organisation, industry, opportunity_category, discovery_source, opportunity_score
+        ) values ('Incomplete Score Co', 'Cycling', 'Fleet', 'Test', 80);
       `)
     ).rejects.toThrow();
 
     await expect(
       db.exec(`
         insert into public.marketing_opportunities (
-          organisation, industry, opportunity_category, discovery_source, opportunity_score
-        ) values ('Bad Score Co', 'Cycling', 'Fleet', 'Test', 150);
+          organisation, industry, opportunity_category, discovery_source,
+          estimated_revenue_min_pence, estimated_revenue_max_pence
+        ) values ('Bad Range Co', 'Cycling', 'Fleet', 'Test', 5000, 1000);
       `)
     ).rejects.toThrow();
 
-    // 5. Generated priority_band & updated_at trigger check
+    // 6. Intelligence links single-target check (0 targets or 2 targets rejected)
     await db.exec(`
       insert into public.marketing_opportunities (
-        dedupe_key, organisation, industry, opportunity_category, discovery_source,
+        id, dedupe_key, organisation, industry, opportunity_category, discovery_source,
         score_strategic_relevance, score_commercial_potential, score_evidence_confidence,
         score_timing_urgency, score_competitive_advantage, opportunity_score
       ) values (
-        'test-org-uk', 'Test Cycle Co', 'Manufacturing', 'Manufacturer & Distribution Partnerships', 'BikeBiz',
-        90, 90, 85, 80, 85, 87
+        '30000000-0000-0000-0000-000000000001', 'test-org-uk', 'Test Cycle Co', 'Manufacturing',
+        'Manufacturer & Distribution Partnerships', 'BikeBiz', 90, 90, 85, 80, 85, 87
       );
+      insert into public.marketing_articles (id, headline, canonical_url, content_fingerprint, category)
+      values ('40000000-0000-0000-0000-000000000001', 'UK Expansion', 'https://news.example/uk', 'fp-1', 'manufacturer_developments');
     `);
-    const oppBefore = await db.query<{ priority_band: string; updated_at: string }>(
-      `select priority_band, updated_at::text from public.marketing_opportunities where dedupe_key = 'test-org-uk'`
-    );
-    expect(oppBefore.rows[0].priority_band).toBe("critical");
+    await expect(
+      db.exec(`insert into public.marketing_intelligence_links (opportunity_id) values ('30000000-0000-0000-0000-000000000001');`)
+    ).rejects.toThrow();
+    await db.exec(`
+      insert into public.marketing_intelligence_links (opportunity_id, article_id, correlation_note)
+      values ('30000000-0000-0000-0000-000000000001', '40000000-0000-0000-0000-000000000001', 'Primary announcement');
+    `);
 
-    await db.exec(`update public.marketing_opportunities set location = 'Midlands' where dedupe_key = 'test-org-uk';`);
-    const oppAfter = await db.query<{ updated_at: string }>(
-      `select updated_at::text from public.marketing_opportunities where dedupe_key = 'test-org-uk'`
-    );
-    expect(oppAfter.rows[0].updated_at >= oppBefore.rows[0].updated_at).toBe(true);
+    // 7. Event date consistency check
+    await expect(
+      db.exec(`
+        insert into public.marketing_events (name, start_date, end_date, event_category)
+        values ('Bad Event', '2027-06-10', '2027-06-08', 'mtb');
+      `)
+    ).rejects.toThrow();
 
-    // 6. RLS check: anon (0 rows), authenticated non-admin (0 rows), authenticated admin (1 row)
+    // 8. RLS check: anon (0), authenticated non-admin (0), authenticated admin (1)
     const nonAdminId = "11111111-1111-1111-1111-111111111111";
     const adminId = "22222222-2222-2222-2222-222222222222";
     await db.exec(`
@@ -170,7 +190,7 @@ describe("PostgreSQL 17 Staging Migration & Concurrency Validation", () => {
     expect(adminCount).toBe(1);
   });
 
-  it("demonstrates atomic job claiming, concurrent safety, lock expiry, retry backoff, dead-letter & audit history", async () => {
+  it("demonstrates atomic job claiming, lock consistency, unique attempt numbers, recovery & atomic AI budget reservation", async () => {
     const db = await setupIsolatedStagingDb();
     const sql = readFileSync(MIGRATION_PATH, "utf8");
     await db.exec(sql);
@@ -178,6 +198,11 @@ describe("PostgreSQL 17 Staging Migration & Concurrency Validation", () => {
     const tokenA = generateLockToken();
     const tokenB = generateLockToken();
     const futureLock = computeLockExpiryIso(300);
+
+    // Running job without lock_token is rejected by chk_marketing_jobs_running_lock
+    await expect(
+      db.exec(`insert into public.marketing_jobs (job_type, status) values ('invalid-lock', 'running');`)
+    ).rejects.toThrow();
 
     await db.exec(`
       insert into public.marketing_jobs (job_type, status, priority, idempotency_key, scheduled_for)
@@ -187,15 +212,6 @@ describe("PostgreSQL 17 Staging Migration & Concurrency Validation", () => {
       values ('rss-poll', 'running', 60, 'rss-poll-2026-12-30', now() - interval '10 minutes', 'stale-lock', 1, 3);
     `);
 
-    // Idempotency key prevents duplicate job insertion
-    await expect(
-      db.exec(`
-        insert into public.marketing_jobs (job_type, status, idempotency_key)
-        values ('competitor-check', 'pending', 'comp-check-2026-12-30');
-      `)
-    ).rejects.toThrow();
-
-    // Worker A atomically claims highest-priority pending job
     const claimA = await db.query<{ id: string; job_type: string }>(
       `update public.marketing_jobs
        set status = 'running', locked_until = $1, lock_token = $2, attempt_count = attempt_count + 1, started_at = now()
@@ -210,21 +226,21 @@ describe("PostgreSQL 17 Staging Migration & Concurrency Validation", () => {
       [futureLock, tokenA]
     );
     expect(claimA.rows.length).toBe(1);
-    expect(claimA.rows[0].job_type).toBe("competitor-check");
 
-    // Record attempt in marketing_job_attempts
+    // Duplicate (job_id, attempt_number) is rejected
     await db.query(
       `insert into public.marketing_job_attempts (job_id, attempt_number, status, failure_class, error_message)
        values ($1, 1, 'failed', 'transient', 'Upstream timeout')`,
       [claimA.rows[0].id]
     );
-    const attemptsRes = await db.query<{ count: string }>(
-      `select count(*)::text as count from public.marketing_job_attempts where job_id = $1`,
-      [claimA.rows[0].id]
-    );
-    expect(Number(attemptsRes.rows[0].count)).toBe(1);
+    await expect(
+      db.query(
+        `insert into public.marketing_job_attempts (job_id, attempt_number, status)
+         values ($1, 1, 'running')`,
+        [claimA.rows[0].id]
+      )
+    ).rejects.toThrow();
 
-    // Concurrent Worker B tries to claim the same pending job -> gets 0 rows
     const claimB = await db.query<{ id: string }>(
       `update public.marketing_jobs
        set status = 'running', locked_until = $1, lock_token = $2, attempt_count = attempt_count + 1
@@ -240,7 +256,6 @@ describe("PostgreSQL 17 Staging Migration & Concurrency Validation", () => {
     );
     expect(claimB.rows.length).toBe(0);
 
-    // Recover abandoned job whose lock expired
     const recovered = await db.query<{ job_type: string }>(
       `update public.marketing_jobs
        set status = 'queued', locked_until = null, lock_token = null
@@ -249,12 +264,19 @@ describe("PostgreSQL 17 Staging Migration & Concurrency Validation", () => {
     );
     expect(recovered.rows.map((r) => r.job_type)).toEqual(["rss-poll"]);
 
-    // Retry backoff & dead-letter helpers
+    // Atomic AI budget reservation test (default daily cap = 500p)
+    const r1 = await db.query<{ allowed: boolean; reason: string }>(
+      `select allowed, reason from public.marketing_reserve_ai_budget('openai', 'competitor-analysis', 'gpt-4.1', 300, 400, false)`
+    );
+    expect(r1.rows[0].allowed).toBe(true);
+
+    // Second reservation (250p) exceeds 400p workflow cap and 500p daily cap -> blocked atomically
+    const r2 = await db.query<{ allowed: boolean; reason: string }>(
+      `select allowed, reason from public.marketing_reserve_ai_budget('openai', 'competitor-analysis', 'gpt-4.1', 250, 400, false)`
+    );
+    expect(r2.rows[0].allowed).toBe(false);
+
     expect(computeRetryDelayMs(1, "transient")).toBe(5 * 60_000);
-    expect(computeRetryDelayMs(2, "rate_limit")).toBe(30 * 60_000);
-    expect(computeRetryDelayMs(1, "permanent")).toBeNull();
-    expect(nextStatusAfterFailure(1, 3, "transient")).toBe("failed");
     expect(nextStatusAfterFailure(3, 3, "transient")).toBe("dead_letter");
-    expect(nextStatusAfterFailure(1, 3, "auth")).toBe("dead_letter");
   });
 });

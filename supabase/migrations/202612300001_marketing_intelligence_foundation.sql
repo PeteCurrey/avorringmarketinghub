@@ -1,24 +1,45 @@
 -- =============================================================================
 -- AVORRIA MARKETING INTELLIGENCE — HARDENED ADDITIVE FOUNDATION MIGRATION
 -- Target Supabase Project: srwnksmwmnctpuntsdxf (Avorria Performance)
--- Reconciles: Master Build Directive + Directive 014 (Morgan) + Foundation Hardening
+-- Reconciles: Master Build Directive + Directive 014 (Morgan) + Directive 015
 --
 -- SAFETY GUARANTEES:
--- 1. Strictly additive: only creates public.marketing_* tables, indexes, triggers & functions.
--- 2. Preflight checks abort if incompatible pre-existing marketing_* objects exist.
--- 3. Zero DROP TABLE, zero TRUNCATE, zero ALTER on existing Avorria tables.
--- 4. Zero DROP TRIGGER IF EXISTS / DROP POLICY IF EXISTS / silent CREATE OR REPLACE.
--- 5. RLS enabled on every table with default-deny for anon/public.
--- 6. Do NOT apply remotely until reviewed and approved by the owner.
+-- 1. Explicit transactional execution (BEGIN ... COMMIT).
+-- 2. Strictly additive: only creates public.marketing_* tables, indexes, triggers & functions.
+-- 3. Preflight checks abort if incompatible pre-existing marketing_* objects exist
+--    or if public.is_admin() / public.control_records do not match expected signatures.
+-- 4. Zero DROP TABLE, zero TRUNCATE, zero ALTER on existing Avorria tables.
+-- 5. SECURITY INVOKER functions with explicit search_path = public and REVOKE FROM PUBLIC.
+-- 6. RLS enabled on all 44 tables with default-deny for anon/public.
+-- 7. Do NOT apply remotely until reviewed and approved by the owner.
 -- =============================================================================
+
+begin;
 
 -- -----------------------------------------------------------------------------
 -- 0. PREFLIGHT SAFETY CHECKS
 -- -----------------------------------------------------------------------------
 do $$
 declare
-  existing_marketing_count integer;
-  expected_core_cols integer;
+  expected_tables text[] := array[
+    'marketing_settings', 'marketing_integrations', 'marketing_api_usage', 'marketing_audit_logs',
+    'marketing_competitor_categories', 'marketing_competitors', 'marketing_competitor_category_map',
+    'marketing_competitor_domains', 'marketing_competitor_snapshots', 'marketing_competitor_changes',
+    'marketing_keyword_groups', 'marketing_keywords', 'marketing_keyword_snapshots', 'marketing_keyword_opportunities',
+    'marketing_social_accounts', 'marketing_social_posts', 'marketing_social_snapshots',
+    'marketing_sources', 'marketing_source_runs', 'marketing_articles', 'marketing_article_entities',
+    'marketing_event_sources', 'marketing_events',
+    'marketing_brand_mentions', 'marketing_ai_visibility_queries', 'marketing_ai_visibility_results',
+    'marketing_campaigns', 'marketing_campaign_snapshots', 'marketing_landing_page_snapshots',
+    'marketing_attribution_events', 'marketing_content',
+    'marketing_evidence_items', 'marketing_opportunities', 'marketing_intelligence_links',
+    'marketing_alert_rules', 'marketing_notifications', 'marketing_automations', 'marketing_automation_runs',
+    'marketing_jobs', 'marketing_job_attempts',
+    'marketing_ai_conversations', 'marketing_ai_messages', 'marketing_reports', 'marketing_recommendations'
+  ];
+  existing_tables text[];
+  missing_tables text[];
+  unexpected_tables text[];
   fn_rettype text;
   fn_prosecdef boolean;
 begin
@@ -42,26 +63,24 @@ begin
     raise exception 'Preflight failed: expected zero-argument boolean function public.is_admin() does not exist.';
   end if;
 
-  -- Reject partial or incompatible pre-existing marketing_* tables
-  select count(*) into existing_marketing_count
+  -- Check all pre-existing marketing_* tables against full 44-table manifest
+  select coalesce(array_agg(table_name order by table_name), '{}')
+  into existing_tables
   from information_schema.tables
   where table_schema = 'public' and table_name like 'marketing_%';
 
-  if existing_marketing_count > 0 and existing_marketing_count <> 44 then
-    raise exception 'Preflight failed: found % pre-existing marketing_* tables (expected 0 or 44). Aborting to prevent partial/incompatible schema.', existing_marketing_count;
-  end if;
+  if array_length(existing_tables, 1) is not null then
+    select coalesce(array_agg(t), '{}') into missing_tables
+    from unnest(expected_tables) as t
+    where not (t = any(existing_tables));
 
-  if existing_marketing_count = 44 then
-    select count(*) into expected_core_cols
-    from information_schema.columns
-    where table_schema = 'public'
-      and (
-        (table_name = 'marketing_settings' and column_name = 'opportunity_scoring_weights')
-        or (table_name = 'marketing_jobs' and column_name = 'lock_token')
-        or (table_name = 'marketing_opportunities' and column_name = 'priority_band')
-      );
-    if expected_core_cols <> 3 then
-      raise exception 'Preflight failed: pre-existing marketing_* tables do not match expected hardened schema.';
+    select coalesce(array_agg(t), '{}') into unexpected_tables
+    from unnest(existing_tables) as t
+    where not (t = any(expected_tables));
+
+    if array_length(missing_tables, 1) is not null or array_length(unexpected_tables, 1) is not null then
+      raise exception 'Preflight failed: incompatible pre-existing marketing_* schema. Missing: %, Unexpected: %',
+        missing_tables, unexpected_tables;
     end if;
   end if;
 
@@ -151,9 +170,9 @@ create table if not exists public.marketing_api_usage (
   automation_id uuid,
   job_id uuid,
   model_name text,
-  input_tokens integer not null default 0,
-  output_tokens integer not null default 0,
-  request_count integer not null default 1,
+  input_tokens integer not null default 0 check (input_tokens >= 0),
+  output_tokens integer not null default 0 check (output_tokens >= 0),
+  request_count integer not null default 1 check (request_count >= 0),
   estimated_cost_pence integer not null default 0 check (estimated_cost_pence >= 0),
   metadata jsonb not null default '{}'::jsonb,
   occurred_at timestamptz not null default now()
@@ -220,17 +239,22 @@ create table if not exists public.marketing_competitor_domains (
   last_status_code integer,
   last_error text,
   created_at timestamptz not null default now(),
-  unique (competitor_id, url)
+  unique (competitor_id, url),
+  unique (competitor_id, id)
 );
 
 create table if not exists public.marketing_competitor_snapshots (
   id uuid primary key default gen_random_uuid(),
   competitor_id uuid not null references public.marketing_competitors(id) on delete cascade,
-  domain_id uuid not null references public.marketing_competitor_domains(id) on delete cascade,
+  domain_id uuid not null,
   content_hash text not null,
   normalised_text text not null,
   http_status integer,
-  fetched_at timestamptz not null default now()
+  fetched_at timestamptz not null default now(),
+  constraint fk_marketing_snapshots_domain_owner
+    foreign key (competitor_id, domain_id)
+    references public.marketing_competitor_domains(competitor_id, id)
+    on delete cascade
 );
 
 create table if not exists public.marketing_competitor_changes (
@@ -338,9 +362,9 @@ create table if not exists public.marketing_social_posts (
   content_type text,
   caption text,
   hashtags text[] not null default '{}',
-  likes_count integer,
-  comments_count integer,
-  views_count integer,
+  likes_count integer check (likes_count is null or likes_count >= 0),
+  comments_count integer check (comments_count is null or comments_count >= 0),
+  views_count integer check (views_count is null or views_count >= 0),
   themes text[] not null default '{}',
   source_provider text not null,
   is_public_metric boolean not null default true,
@@ -351,9 +375,9 @@ create table if not exists public.marketing_social_posts (
 create table if not exists public.marketing_social_snapshots (
   id uuid primary key default gen_random_uuid(),
   account_id uuid not null references public.marketing_social_accounts(id) on delete cascade,
-  followers_count integer,
-  posts_last_30d integer,
-  avg_public_engagement numeric(10,2),
+  followers_count integer check (followers_count is null or followers_count >= 0),
+  posts_last_30d integer check (posts_last_30d is null or posts_last_30d >= 0),
+  avg_public_engagement numeric(10,2) check (avg_public_engagement is null or avg_public_engagement >= 0),
   source_provider text not null,
   recorded_at timestamptz not null default now()
 );
@@ -443,10 +467,11 @@ create table if not exists public.marketing_events (
   relevance_to_avorria text,
   commercial_opportunity text,
   recommended_actions text,
-  advance_alert_days integer not null default 30,
+  advance_alert_days integer not null default 30 check (advance_alert_days >= 0),
   archived_at timestamptz,
   created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
+  updated_at timestamptz not null default now(),
+  constraint chk_marketing_events_dates check (end_date is null or end_date >= start_date)
 );
 
 -- =============================================================================
@@ -509,7 +534,8 @@ create table if not exists public.marketing_campaigns (
   associated_landing_pages text[] not null default '{}',
   archived_at timestamptz,
   created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
+  updated_at timestamptz not null default now(),
+  constraint chk_marketing_campaigns_dates check (end_date is null or start_date is null or end_date >= start_date)
 );
 
 create table if not exists public.marketing_campaign_snapshots (
@@ -655,7 +681,20 @@ create table if not exists public.marketing_opportunities (
   research_history jsonb not null default '[]'::jsonb,
   archived_at timestamptz,
   created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
+  updated_at timestamptz not null default now(),
+  constraint chk_marketing_opportunities_scoring_complete check (
+    opportunity_score is null or (
+      score_strategic_relevance is not null and
+      score_commercial_potential is not null and
+      score_evidence_confidence is not null and
+      score_timing_urgency is not null and
+      score_competitive_advantage is not null
+    )
+  ),
+  constraint chk_marketing_opportunities_revenue_range check (
+    estimated_revenue_min_pence is null or estimated_revenue_max_pence is null
+    or estimated_revenue_min_pence <= estimated_revenue_max_pence
+  )
 );
 
 create table if not exists public.marketing_intelligence_links (
@@ -667,7 +706,10 @@ create table if not exists public.marketing_intelligence_links (
   event_id uuid references public.marketing_events(id) on delete cascade,
   keyword_opportunity_id uuid references public.marketing_keyword_opportunities(id) on delete cascade,
   correlation_note text,
-  created_at timestamptz not null default now()
+  created_at timestamptz not null default now(),
+  constraint chk_marketing_intelligence_links_single_target check (
+    num_nonnulls(evidence_id, article_id, competitor_change_id, event_id, keyword_opportunity_id) = 1
+  )
 );
 
 -- =============================================================================
@@ -745,7 +787,7 @@ create table if not exists public.marketing_jobs (
   scheduled_for timestamptz not null default now(),
   locked_until timestamptz,
   lock_token text,
-  attempt_count integer not null default 0,
+  attempt_count integer not null default 0 check (attempt_count >= 0),
   max_attempts integer not null default 3 check (max_attempts >= 1),
   idempotency_key text unique,
   payload jsonb not null default '{}'::jsonb,
@@ -756,19 +798,24 @@ create table if not exists public.marketing_jobs (
   finished_at timestamptz,
   cancelled_at timestamptz,
   created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
+  updated_at timestamptz not null default now(),
+  constraint chk_marketing_jobs_attempt_bounds check (attempt_count <= max_attempts),
+  constraint chk_marketing_jobs_running_lock check (
+    status <> 'running' or (locked_until is not null and lock_token is not null)
+  )
 );
 
 create table if not exists public.marketing_job_attempts (
   id uuid primary key default gen_random_uuid(),
   job_id uuid not null references public.marketing_jobs(id) on delete cascade,
-  attempt_number integer not null,
+  attempt_number integer not null check (attempt_number >= 1),
   status text not null check (status in ('running', 'succeeded', 'failed')),
   failure_class text check (failure_class in ('transient', 'rate_limit', 'auth', 'permanent', 'budget_cap')),
   error_message text,
-  duration_ms integer,
+  duration_ms integer check (duration_ms is null or duration_ms >= 0),
   started_at timestamptz not null default now(),
-  finished_at timestamptz
+  finished_at timestamptz,
+  unique (job_id, attempt_number)
 );
 
 create table if not exists public.marketing_ai_conversations (
@@ -842,6 +889,11 @@ create index if not exists idx_marketing_notifications_unread on public.marketin
 create unique index if not exists idx_marketing_notifications_dedupe on public.marketing_notifications (dedupe_key) where dedupe_key is not null and archived_at is null;
 create unique index if not exists idx_marketing_opportunities_dedupe on public.marketing_opportunities (dedupe_key) where dedupe_key is not null and archived_at is null;
 create index if not exists idx_marketing_jobs_queue on public.marketing_jobs (status, priority desc, scheduled_for asc) where status in ('pending', 'queued', 'running');
+create index if not exists idx_marketing_jobs_automation on public.marketing_jobs (automation_id);
+create index if not exists idx_marketing_job_attempts_job on public.marketing_job_attempts (job_id, attempt_number);
+create index if not exists idx_marketing_intelligence_links_opp on public.marketing_intelligence_links (opportunity_id);
+create index if not exists idx_marketing_attribution_campaign on public.marketing_attribution_events (campaign_id, occurred_at desc);
+create index if not exists idx_marketing_campaign_snapshots_lookup on public.marketing_campaign_snapshots (campaign_id, snapshot_date desc);
 create index if not exists idx_marketing_ai_messages_conv on public.marketing_ai_messages (conversation_id, created_at asc);
 create index if not exists idx_marketing_recommendations_pending on public.marketing_recommendations (created_at desc) where owner_decision = 'pending';
 
@@ -923,7 +975,11 @@ begin
       if not exists (
         select 1 from pg_policies
         where schemaname = 'public' and tablename = tbl and policyname = 'Admins only'
-          and cmd = 'ALL' and qual = 'is_admin()'
+          and cmd = 'ALL'
+          and permissive = 'PERMISSIVE'
+          and 'public'::name = any(roles)
+          and qual = 'is_admin()'
+          and with_check = 'is_admin()'
       ) then
         raise exception 'Policy "Admins only" on public.% exists with unexpected definition.', tbl;
       end if;
@@ -998,3 +1054,100 @@ insert into public.marketing_automations (slug, name, description, cron_expressi
   ('weekly-competitive-intelligence', 'Weekly competitive intelligence report', 'Summarises competitor changes and strategic implications.', '0 8 * * 5', '3_recommend', false),
   ('monthly-market-opportunity', 'Monthly market opportunity report', 'Identifies new commercial partnerships and fleet/corporate prospects.', '0 8 1 * *', '3_recommend', false)
 on conflict (slug) do nothing;
+
+-- =============================================================================
+-- 14. ATOMIC AI BUDGET RESERVATION FUNCTION (SECURITY INVOKER)
+-- =============================================================================
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'public' and p.proname = 'marketing_reserve_ai_budget'
+  ) then
+    create function public.marketing_reserve_ai_budget(
+      p_provider_key text,
+      p_feature_area text,
+      p_model_name text,
+      p_estimated_cost_pence integer,
+      p_workflow_daily_cap_pence integer default null,
+      p_is_essential boolean default false
+    )
+    returns table (allowed boolean, reservation_id uuid, reason text)
+    language plpgsql
+    security invoker
+    set search_path = public
+    as $fn$
+    declare
+      v_daily_cap integer;
+      v_monthly_cap integer;
+      v_daily_spend integer;
+      v_monthly_spend integer;
+      v_workflow_spend integer;
+      v_res_id uuid;
+    begin
+      if p_estimated_cost_pence < 0 then
+        return query select false, null::uuid, 'Estimated cost cannot be negative.';
+        return;
+      end if;
+
+      perform pg_advisory_xact_lock(hashtext('marketing_ai_budget'));
+
+      select ai_max_daily_spend_pence, ai_max_monthly_spend_pence
+      into v_daily_cap, v_monthly_cap
+      from public.marketing_settings
+      where singleton_key = 'default';
+
+      if not found then
+        return query select false, null::uuid, 'Marketing settings unavailable; failing closed.';
+        return;
+      end if;
+
+      select coalesce(sum(estimated_cost_pence), 0) into v_daily_spend
+      from public.marketing_api_usage
+      where occurred_at >= date_trunc('day', now() at time zone 'utc');
+
+      select coalesce(sum(estimated_cost_pence), 0) into v_monthly_spend
+      from public.marketing_api_usage
+      where occurred_at >= date_trunc('month', now() at time zone 'utc');
+
+      if v_monthly_spend + p_estimated_cost_pence > v_monthly_cap then
+        return query select false, null::uuid, 'Monthly AI spend cap reached.';
+        return;
+      end if;
+
+      if v_daily_spend + p_estimated_cost_pence > v_daily_cap then
+        return query select false, null::uuid, 'Daily AI spend cap reached.';
+        return;
+      end if;
+
+      if not p_is_essential and p_workflow_daily_cap_pence is not null then
+        select coalesce(sum(estimated_cost_pence), 0) into v_workflow_spend
+        from public.marketing_api_usage
+        where feature_area = p_feature_area
+          and occurred_at >= date_trunc('day', now() at time zone 'utc');
+
+        if v_workflow_spend + p_estimated_cost_pence > p_workflow_daily_cap_pence then
+          return query select false, null::uuid, 'Workflow daily budget cap reached.';
+          return;
+        end if;
+      end if;
+
+      insert into public.marketing_api_usage (
+        provider_key, feature_area, model_name, request_count, estimated_cost_pence,
+        metadata
+      ) values (
+        p_provider_key, p_feature_area, p_model_name, 1, p_estimated_cost_pence,
+        jsonb_build_object('reservation', true)
+      )
+      returning id into v_res_id;
+
+      return query select true, v_res_id, 'Reserved'::text;
+    end;
+    $fn$;
+    revoke all on function public.marketing_reserve_ai_budget(text, text, text, integer, integer, boolean) from public;
+  end if;
+end $$;
+
+commit;
