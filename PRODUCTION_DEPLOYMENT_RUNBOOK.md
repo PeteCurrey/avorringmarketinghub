@@ -7,13 +7,12 @@
 
 ---
 
-## 1. Pre-Approved Preparation vs. Owner-Gated Actions
-- **Completed (Approved):** Phase 1 Next.js/Cloudflare application, owner auth, 44-table additive migration SQL, unit/API/PostgreSQL 17 functional tests, and GitHub release on `main`.
+## 1. Completed Engineering Gates vs. Owner-Gated Actions
+- **Completed:** Phase 1 Next.js/Cloudflare application, owner auth, 44-table additive migration SQL, unit/API/PG17 functional tests, and **real multi-session PostgreSQL 17.4 TCP concurrency & RLS certification**.
 - **Requires Explicit Owner Approval:**
-  1. Running `STAGING_POSTGRES_URL="postgres://..." node tests/pg17-concurrency.mjs` on a staging PostgreSQL 17 instance / Supabase branch.
-  2. Applying `202612300001_marketing_intelligence_foundation.sql` to `srwnksmwmnctpuntsdxf`.
-  3. Setting Cloudflare Worker secrets and deploying to `marketing.avorria.com`.
-  4. Enabling `OPENAI_API_KEY` and scheduled automations.
+  1. Applying `202612300001_marketing_intelligence_foundation.sql` to `srwnksmwmnctpuntsdxf`.
+  2. Setting Cloudflare Worker secrets and deploying to `marketing.avorria.com`.
+  3. Enabling `OPENAI_API_KEY` and scheduled automations in Phases 2–7.
 
 ## 2. Supabase Migration Procedure (After Owner Approval)
 1. Verify `shasum -a 256 supabase/migrations/202612300001_marketing_intelligence_foundation.sql` = `450489aaaf3f463667ff1a4403f1ea0e78b1fb0ec49095d5df871911f6cb5b43`.

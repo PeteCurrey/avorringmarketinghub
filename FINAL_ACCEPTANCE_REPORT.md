@@ -1,37 +1,31 @@
 # FINAL ACCEPTANCE REPORT — AVORRIA MARKETING INTELLIGENCE
 
 **Repository:** `PeteCurrey/avorringmarketinghub` (`main`)  
+**Directive 019 Baseline:** `d215d6a2a4bd56fbc0249d1f90283828f60fd213`  
 **Target Supabase Project:** `srwnksmwmnctpuntsdxf` (`Avorria Performance`, PostgreSQL `17.12`)  
-**Migration Candidate:** `supabase/migrations/202612300001_marketing_intelligence_foundation.sql`  
+**Migration Candidate:** `supabase/migrations/202612300001_marketing_intelligence_foundation.sql` (unchanged)  
 **Migration SHA-256:** `450489aaaf3f463667ff1a4403f1ea0e78b1fb0ec49095d5df871911f6cb5b43`  
-**Final Classification:** **READY WITH DOCUMENTED EXCEPTIONS**
+**Final Engineering Verdict:** **READY FOR OWNER APPROVAL**
 
 ---
 
-## 1. Executive Summary & Architecture Assessment
+## 1. Directive 020 Work Performed
 
-The **Phase 1 Foundation** of Avorria Marketing Intelligence (`marketing.avorria.com`) is complete, verified, and cleanly isolated from the existing `avorriaperformance` website and operational database:
-- **Cloudflare Workers Runtime:** Configured via `@opennextjs/cloudflare`, `wrangler.jsonc`, `open-next.config.ts`, and `cloudflare/worker.js` (`scheduled(event, env, ctx)` cron triggers).
-- **Non-Destructive Supabase Integration:** Reads authoritative Avorria counts from `public.control_records` and `public.intake_requests` without duplicating customer, booking, or financial records. All 44 new tables are strictly namespaced `public.marketing_*` and **have not been applied to production**.
+- Provisioned a disposable, isolated **PostgreSQL 17.4** TCP staging instance (`127.0.0.1:54329`, `avorria_staging`) completely separate from production `srwnksmwmnctpuntsdxf`, then disposed of it cleanly after certification.
+- Executed `tests/pg17-concurrency.mjs` using 4 independent TCP `pg.Client` sessions (`admin`, `c1`, `c2`, `c3`) to resolve the sole P1 engineering blocker from Directive 019:
+  - **Concurrent Migration Serialisation:** 2 simultaneous installations → 1 succeeded, 1 rejected cleanly by preflight.
+  - **Multi-Session Queue Claiming & Fencing (10 iterations × 3 workers):** Exactly 1 winner per job; duplicate `idempotency_key` rejected; stale worker completion rejected.
+  - **Transaction Rollback:** Failure/rollback mid-claim left 0 partial job or attempt rows.
+  - **Multi-Session AI Budget & Recovery (5 iterations × 3 workers):** Global 500p cap enforced (`1` of `3` simultaneous 300p reservations allowed), double-settlement prevented (`1` of `3`), and concurrent recovery on expired `api_succeeded` reservations succeeded once (`1` of `2`).
+  - **Table-Level RLS & Function Privilege Certification:** Verified `44/44` `marketing_*` tables return `0` rows for `anon` and non-admin `authenticated`, `1` row for `admin`, and `anon`/`authenticated` are denied `EXECUTE` on `marketing_*` functions.
 
-## 2. Functional Completeness (Honest Module Status)
+## 2. Final Application & Foundation Status
 
-| Module / Route | Status | What Is Implemented | What Remains (Phases 2–7) |
-| :--- | :---: | :--- | :--- |
-| `/login` & Owner Auth | **Complete** | `scrypt` + HMAC-SHA256 `avorria_marketing_owner` cookie, `role === 'owner'`, `active === true`, `sessionVersion`, 5-try lockout, IP rate limit | None |
-| `/admin` (Command Centre) | **Phase 1 Live** | Dynamic UK greeting, live read-only Avorria counts (`bookings`, `enquiries`, `clients`), integration health notices, AI budget indicator | Live intelligence timeline & daily briefing population (Phases 2–5) |
-| `/settings` | **Phase 1 Foundation** | 11-tab navigation, general/AI/cost/integration status views | Full CRUD forms wired post-migration (Phases 2–7) |
-| `/api/health`, `/api/cron/dispatch` | **Phase 1 Live** | Liveness endpoint; `CRON_SECRET`-protected dispatcher | Worker job execution handlers (Phases 2–7) |
-| `/ask`, `/intelligence`, `/competitors`, `/search`, `/social`, `/industry`, `/campaigns`, `/analytics`, `/opportunities` | **Phase 1 Shell** | Protected by `requireOwner()`, consistent `.desk` UI, clear phase & integration readiness status | Full domain workflows & external provider adapters (Phases 2–6) |
-| Job Queue & AI Budget (`queue.ts`, `budget.ts`, `validate.ts`) | **Foundation Complete** | Fenced claiming, retryable `queued` lifecycle, dead-lettering, atomic AI budget reservation, `api_succeeded` recovery, attribution validator | Live OpenAI Responses API & scheduled workers (Phases 2–7) |
+- **P0 Defects:** `0`
+- **P1 Defects:** `0` (Directive 019 P1 closed)
+- **P2 (Future Product Phases 2–7):** Domain UI CRUD, GSC, GA4, OpenAI, and RSS/competitor collectors remain scoped for post-migration implementation phases and are not represented as operational.
+- **P3 (Non-critical):** 2 ESLint `import/no-anonymous-default-export` warnings in `open-next.config.ts` and `postcss.config.mjs`.
 
-## 3. Defect Classification Summary
+## 3. Production Approval Recommendation
 
-- **P0 (Critical):** **0** open defects.
-- **P1 (Production-Blocking):** **1** documented environment exception — genuine multi-session TCP concurrency (`tests/pg17-concurrency.mjs`) has not yet been executed because no local PostgreSQL 17 server or container runtime (`Docker`/`OrbStack`) is installed on this host, and production execution is prohibited.
-- **P2 (Important):** **1** — Phases 2–7 domain UI CRUD and external provider adapters (GSC, GA4, OpenAI, RSS/competitor collectors) are intentionally scoped for post-migration implementation phases.
-- **P3 (Non-critical):** **1** — 2 ESLint `import/no-anonymous-default-export` warnings in `open-next.config.ts` and `postcss.config.mjs`.
-
-## 4. Final Release Recommendation
-
-**READY WITH DOCUMENTED EXCEPTIONS** — Phase 1 codebase and migration `450489aaaf3f463667ff1a4403f1ea0e78b1fb0ec49095d5df871911f6cb5b43` pass all local PostgreSQL 17 functional, security, and build gates. Production Supabase migration remains **`NO-GO`** until `STAGING_POSTGRES_URL=... node tests/pg17-concurrency.mjs` is executed on a multi-session PostgreSQL 17 staging instance and Pete grants explicit approval.
+**GO FOR OWNER MIGRATION APPROVAL** — The 44-table database foundation (`450489aaaf3f463667ff1a4403f1ea0e78b1fb0ec49095d5df871911f6cb5b43`) is certified on PostgreSQL 17.4 with real multi-session TCP concurrency and full RLS verification. Production remains untouched pending Pete's explicit approval.
