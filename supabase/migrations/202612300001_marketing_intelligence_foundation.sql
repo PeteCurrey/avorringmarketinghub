@@ -17,6 +17,9 @@
 
 begin;
 
+-- A2. Deterministic transaction-scoped advisory lock to serialize concurrent migration runs
+select pg_advisory_xact_lock(hashtext('avorria_marketing_foundation_202612300001'));
+
 -- -----------------------------------------------------------------------------
 -- 0. INITIAL-INSTALL PREFLIGHT SAFETY CHECKS (ZERO EXISTING MARKETING OBJECTS)
 -- -----------------------------------------------------------------------------
@@ -25,7 +28,17 @@ declare
   colliding_relations text[];
   colliding_functions text[];
   colliding_triggers text[];
+  missing_roles text[];
 begin
+  -- Verify required database roles exist (fail closed)
+  select coalesce(array_agg(r order by r), '{}') into missing_roles
+  from unnest(array['anon', 'authenticated', 'service_role']) as r
+  where not exists (select 1 from pg_roles where rolname = r);
+
+  if array_length(missing_roles, 1) is not null then
+    raise exception 'Preflight failed: required database role(s) missing: %', missing_roles;
+  end if;
+
   -- Verify existing Avorria operational table
   if not exists (
     select 1 from information_schema.tables
@@ -122,7 +135,7 @@ revoke all on function public.marketing_validate_job_transition() from public;
 -- 1. SETTINGS, INTEGRATIONS, API USAGE & AUDIT (4 tables)
 -- =============================================================================
 
-create table if not exists public.marketing_settings (
+create table public.marketing_settings (
   id uuid primary key default gen_random_uuid(),
   singleton_key text not null unique default 'default',
   business_name text not null default 'Avorria Performance Engineering',
@@ -137,6 +150,7 @@ create table if not exists public.marketing_settings (
   ai_max_execution_seconds integer not null default 120 check (ai_max_execution_seconds > 0),
   ai_max_daily_spend_pence integer not null default 500 check (ai_max_daily_spend_pence >= 0),
   ai_max_monthly_spend_pence integer not null default 5000 check (ai_max_monthly_spend_pence >= 0),
+  ai_reservation_ttl_seconds integer not null default 300 check (ai_reservation_ttl_seconds >= 30),
   ai_require_approval_for_actions boolean not null default true,
   ai_data_permissions jsonb not null default '{"bookings":true,"enquiries":true,"competitors":true,"keywords":true,"industry":true}'::jsonb,
   opportunity_scoring_weights jsonb not null default '{"strategic_relevance":0.25,"commercial_potential":0.25,"evidence_confidence":0.20,"timing_urgency":0.15,"competitive_advantage":0.15}'::jsonb,
@@ -146,7 +160,7 @@ create table if not exists public.marketing_settings (
   updated_at timestamptz not null default now()
 );
 
-create table if not exists public.marketing_integrations (
+create table public.marketing_integrations (
   id uuid primary key default gen_random_uuid(),
   provider_key text not null unique,
   display_name text not null,
@@ -162,7 +176,7 @@ create table if not exists public.marketing_integrations (
   updated_at timestamptz not null default now()
 );
 
-create table if not exists public.marketing_api_usage (
+create table public.marketing_api_usage (
   id uuid primary key default gen_random_uuid(),
   provider_key text not null,
   feature_area text not null,
@@ -174,11 +188,15 @@ create table if not exists public.marketing_api_usage (
   request_count integer not null default 1 check (request_count >= 0),
   estimated_cost_pence integer not null default 0 check (estimated_cost_pence >= 0),
   reservation_status text not null default 'settled' check (reservation_status in ('reserved', 'settled', 'failed', 'expired_reconciled')),
+  expires_at timestamptz,
+  settled_at timestamptz,
+  reconciled_at timestamptz,
+  reconciliation_reason text,
   metadata jsonb not null default '{}'::jsonb,
   occurred_at timestamptz not null default now()
 );
 
-create table if not exists public.marketing_audit_logs (
+create table public.marketing_audit_logs (
   id uuid primary key default gen_random_uuid(),
   actor_id text not null,
   actor_name text not null,
@@ -193,7 +211,7 @@ create table if not exists public.marketing_audit_logs (
 -- 2. COMPETITOR INTELLIGENCE (6 tables)
 -- =============================================================================
 
-create table if not exists public.marketing_competitor_categories (
+create table public.marketing_competitor_categories (
   id uuid primary key default gen_random_uuid(),
   slug text not null unique,
   name text not null,
@@ -201,7 +219,7 @@ create table if not exists public.marketing_competitor_categories (
   created_at timestamptz not null default now()
 );
 
-create table if not exists public.marketing_competitors (
+create table public.marketing_competitors (
   id uuid primary key default gen_random_uuid(),
   name text not null,
   website text,
@@ -222,13 +240,13 @@ create table if not exists public.marketing_competitors (
   updated_at timestamptz not null default now()
 );
 
-create table if not exists public.marketing_competitor_category_map (
+create table public.marketing_competitor_category_map (
   competitor_id uuid not null references public.marketing_competitors(id) on delete cascade,
   category_id uuid not null references public.marketing_competitor_categories(id) on delete cascade,
   primary key (competitor_id, category_id)
 );
 
-create table if not exists public.marketing_competitor_domains (
+create table public.marketing_competitor_domains (
   id uuid primary key default gen_random_uuid(),
   competitor_id uuid not null references public.marketing_competitors(id) on delete cascade,
   url text not null,
@@ -243,7 +261,7 @@ create table if not exists public.marketing_competitor_domains (
   unique (competitor_id, id)
 );
 
-create table if not exists public.marketing_competitor_snapshots (
+create table public.marketing_competitor_snapshots (
   id uuid primary key default gen_random_uuid(),
   competitor_id uuid not null references public.marketing_competitors(id) on delete cascade,
   domain_id uuid not null,
@@ -257,7 +275,7 @@ create table if not exists public.marketing_competitor_snapshots (
     on delete cascade
 );
 
-create table if not exists public.marketing_competitor_changes (
+create table public.marketing_competitor_changes (
   id uuid primary key default gen_random_uuid(),
   competitor_id uuid not null references public.marketing_competitors(id) on delete cascade,
   domain_id uuid,
@@ -280,7 +298,7 @@ create table if not exists public.marketing_competitor_changes (
 -- 3. SEARCH & SEO INTELLIGENCE (4 tables)
 -- =============================================================================
 
-create table if not exists public.marketing_keyword_groups (
+create table public.marketing_keyword_groups (
   id uuid primary key default gen_random_uuid(),
   slug text not null unique,
   name text not null,
@@ -288,7 +306,7 @@ create table if not exists public.marketing_keyword_groups (
   created_at timestamptz not null default now()
 );
 
-create table if not exists public.marketing_keywords (
+create table public.marketing_keywords (
   id uuid primary key default gen_random_uuid(),
   keyword text not null,
   group_id uuid references public.marketing_keyword_groups(id) on delete set null,
@@ -311,7 +329,7 @@ create table if not exists public.marketing_keywords (
   unique (keyword, geographic_target)
 );
 
-create table if not exists public.marketing_keyword_snapshots (
+create table public.marketing_keyword_snapshots (
   id uuid primary key default gen_random_uuid(),
   keyword_id uuid not null references public.marketing_keywords(id) on delete cascade,
   device text not null default 'desktop' check (device in ('desktop', 'mobile')),
@@ -323,7 +341,7 @@ create table if not exists public.marketing_keyword_snapshots (
   recorded_at timestamptz not null default now()
 );
 
-create table if not exists public.marketing_keyword_opportunities (
+create table public.marketing_keyword_opportunities (
   id uuid primary key default gen_random_uuid(),
   keyword_id uuid references public.marketing_keywords(id) on delete set null,
   opportunity_type text not null check (opportunity_type in ('untargeted_keyword', 'competitor_gap', 'missing_landing_page', 'weak_page', 'cannibalisation', 'content_decay', 'internal_linking', 'emerging_demand')),
@@ -342,7 +360,7 @@ create table if not exists public.marketing_keyword_opportunities (
 -- 4. SOCIAL INTELLIGENCE (3 tables)
 -- =============================================================================
 
-create table if not exists public.marketing_social_accounts (
+create table public.marketing_social_accounts (
   id uuid primary key default gen_random_uuid(),
   competitor_id uuid references public.marketing_competitors(id) on delete set null,
   is_own_account boolean not null default false,
@@ -357,7 +375,7 @@ create table if not exists public.marketing_social_accounts (
   unique (platform, profile_url)
 );
 
-create table if not exists public.marketing_social_posts (
+create table public.marketing_social_posts (
   id uuid primary key default gen_random_uuid(),
   account_id uuid not null references public.marketing_social_accounts(id) on delete cascade,
   external_post_id text,
@@ -376,7 +394,7 @@ create table if not exists public.marketing_social_posts (
   unique (account_id, post_url)
 );
 
-create table if not exists public.marketing_social_snapshots (
+create table public.marketing_social_snapshots (
   id uuid primary key default gen_random_uuid(),
   account_id uuid not null references public.marketing_social_accounts(id) on delete cascade,
   followers_count integer check (followers_count is null or followers_count >= 0),
@@ -390,7 +408,7 @@ create table if not exists public.marketing_social_snapshots (
 -- 5. CYCLING INDUSTRY RADAR & EVENTS CALENDAR (6 tables)
 -- =============================================================================
 
-create table if not exists public.marketing_sources (
+create table public.marketing_sources (
   id uuid primary key default gen_random_uuid(),
   name text not null,
   website_url text,
@@ -406,7 +424,7 @@ create table if not exists public.marketing_sources (
   updated_at timestamptz not null default now()
 );
 
-create table if not exists public.marketing_source_runs (
+create table public.marketing_source_runs (
   id uuid primary key default gen_random_uuid(),
   source_id uuid not null references public.marketing_sources(id) on delete cascade,
   status text not null check (status in ('running', 'succeeded', 'failed')),
@@ -417,7 +435,7 @@ create table if not exists public.marketing_source_runs (
   finished_at timestamptz
 );
 
-create table if not exists public.marketing_articles (
+create table public.marketing_articles (
   id uuid primary key default gen_random_uuid(),
   source_id uuid references public.marketing_sources(id) on delete set null,
   headline text not null,
@@ -433,7 +451,7 @@ create table if not exists public.marketing_articles (
   recommended_action text
 );
 
-create table if not exists public.marketing_article_entities (
+create table public.marketing_article_entities (
   id uuid primary key default gen_random_uuid(),
   article_id uuid not null references public.marketing_articles(id) on delete cascade,
   entity_name text not null,
@@ -441,7 +459,7 @@ create table if not exists public.marketing_article_entities (
   unique (article_id, entity_name, entity_type)
 );
 
-create table if not exists public.marketing_event_sources (
+create table public.marketing_event_sources (
   id uuid primary key default gen_random_uuid(),
   name text not null,
   url text not null unique,
@@ -451,7 +469,7 @@ create table if not exists public.marketing_event_sources (
   created_at timestamptz not null default now()
 );
 
-create table if not exists public.marketing_events (
+create table public.marketing_events (
   id uuid primary key default gen_random_uuid(),
   name text not null,
   organiser text,
@@ -482,7 +500,7 @@ create table if not exists public.marketing_events (
 -- 6. BRAND MONITORING & AI SEARCH VISIBILITY (3 tables)
 -- =============================================================================
 
-create table if not exists public.marketing_brand_mentions (
+create table public.marketing_brand_mentions (
   id uuid primary key default gen_random_uuid(),
   subject_name text not null,
   is_avorria boolean not null default true,
@@ -497,7 +515,7 @@ create table if not exists public.marketing_brand_mentions (
   unique (subject_name, source_url)
 );
 
-create table if not exists public.marketing_ai_visibility_queries (
+create table public.marketing_ai_visibility_queries (
   id uuid primary key default gen_random_uuid(),
   query_text text not null unique,
   category text not null default 'general',
@@ -506,7 +524,7 @@ create table if not exists public.marketing_ai_visibility_queries (
   created_at timestamptz not null default now()
 );
 
-create table if not exists public.marketing_ai_visibility_results (
+create table public.marketing_ai_visibility_results (
   id uuid primary key default gen_random_uuid(),
   query_id uuid not null references public.marketing_ai_visibility_queries(id) on delete cascade,
   platform text not null,
@@ -523,7 +541,7 @@ create table if not exists public.marketing_ai_visibility_results (
 -- 7. CAMPAIGNS, ATTRIBUTION & CONTENT STUDIO (5 tables)
 -- =============================================================================
 
-create table if not exists public.marketing_campaigns (
+create table public.marketing_campaigns (
   id uuid primary key default gen_random_uuid(),
   name text not null,
   objective text,
@@ -542,7 +560,7 @@ create table if not exists public.marketing_campaigns (
   constraint chk_marketing_campaigns_dates check (end_date is null or start_date is null or end_date >= start_date)
 );
 
-create table if not exists public.marketing_campaign_snapshots (
+create table public.marketing_campaign_snapshots (
   id uuid primary key default gen_random_uuid(),
   campaign_id uuid references public.marketing_campaigns(id) on delete cascade,
   snapshot_date date not null,
@@ -563,7 +581,7 @@ create table if not exists public.marketing_campaign_snapshots (
   unique (campaign_id, snapshot_date, channel, source_provider)
 );
 
-create table if not exists public.marketing_landing_page_snapshots (
+create table public.marketing_landing_page_snapshots (
   id uuid primary key default gen_random_uuid(),
   page_path text not null,
   snapshot_date date not null,
@@ -580,7 +598,7 @@ create table if not exists public.marketing_landing_page_snapshots (
   unique (page_path, snapshot_date, source_provider)
 );
 
-create table if not exists public.marketing_attribution_events (
+create table public.marketing_attribution_events (
   id uuid primary key default gen_random_uuid(),
   campaign_id uuid references public.marketing_campaigns(id) on delete set null,
   utm_campaign text,
@@ -595,7 +613,7 @@ create table if not exists public.marketing_attribution_events (
   unique (source_table, source_record_id)
 );
 
-create table if not exists public.marketing_content (
+create table public.marketing_content (
   id uuid primary key default gen_random_uuid(),
   campaign_id uuid references public.marketing_campaigns(id) on delete set null,
   content_type text not null check (content_type in ('article', 'landing_page_brief', 'social_post', 'email_draft', 'industry_commentary', 'announcement', 'event_campaign', 'promotional_concept', 'outreach_draft', 'proposal_draft')),
@@ -615,7 +633,7 @@ create table if not exists public.marketing_content (
 -- 8. INTELLIGENCE PROVENANCE & COMMERCIAL OPPORTUNITIES (3 tables)
 -- =============================================================================
 
-create table if not exists public.marketing_evidence_items (
+create table public.marketing_evidence_items (
   id uuid primary key default gen_random_uuid(),
   source_organisation text not null,
   original_url text not null,
@@ -632,7 +650,7 @@ create table if not exists public.marketing_evidence_items (
   unique (original_url, excerpt)
 );
 
-create table if not exists public.marketing_opportunities (
+create table public.marketing_opportunities (
   id uuid primary key default gen_random_uuid(),
   dedupe_key text,
   organisation text not null,
@@ -701,7 +719,7 @@ create table if not exists public.marketing_opportunities (
   )
 );
 
-create table if not exists public.marketing_intelligence_links (
+create table public.marketing_intelligence_links (
   id uuid primary key default gen_random_uuid(),
   opportunity_id uuid references public.marketing_opportunities(id) on delete cascade,
   evidence_id uuid references public.marketing_evidence_items(id) on delete cascade,
@@ -720,7 +738,7 @@ create table if not exists public.marketing_intelligence_links (
 -- 9. ALERTS, BACKGROUND JOBS, AUTOMATIONS & MORGAN AI (10 tables)
 -- =============================================================================
 
-create table if not exists public.marketing_alert_rules (
+create table public.marketing_alert_rules (
   id uuid primary key default gen_random_uuid(),
   name text not null,
   rule_type text not null,
@@ -732,7 +750,7 @@ create table if not exists public.marketing_alert_rules (
   updated_at timestamptz not null default now()
 );
 
-create table if not exists public.marketing_notifications (
+create table public.marketing_notifications (
   id uuid primary key default gen_random_uuid(),
   rule_id uuid references public.marketing_alert_rules(id) on delete set null,
   opportunity_id uuid references public.marketing_opportunities(id) on delete set null,
@@ -749,7 +767,7 @@ create table if not exists public.marketing_notifications (
   created_at timestamptz not null default now()
 );
 
-create table if not exists public.marketing_automations (
+create table public.marketing_automations (
   id uuid primary key default gen_random_uuid(),
   slug text not null unique,
   name text not null,
@@ -770,7 +788,7 @@ create table if not exists public.marketing_automations (
   updated_at timestamptz not null default now()
 );
 
-create table if not exists public.marketing_automation_runs (
+create table public.marketing_automation_runs (
   id uuid primary key default gen_random_uuid(),
   automation_id uuid not null references public.marketing_automations(id) on delete cascade,
   status text not null check (status in ('running', 'succeeded', 'failed', 'skipped_budget')),
@@ -782,7 +800,7 @@ create table if not exists public.marketing_automation_runs (
   finished_at timestamptz
 );
 
-create table if not exists public.marketing_jobs (
+create table public.marketing_jobs (
   id uuid primary key default gen_random_uuid(),
   automation_id uuid references public.marketing_automations(id) on delete set null,
   job_type text not null,
@@ -791,6 +809,8 @@ create table if not exists public.marketing_jobs (
   scheduled_for timestamptz not null default now(),
   locked_until timestamptz,
   lock_token text,
+  worker_id text,
+  execution_generation bigint not null default 0 check (execution_generation >= 0),
   attempt_count integer not null default 0 check (attempt_count >= 0),
   max_attempts integer not null default 3 check (max_attempts >= 1),
   idempotency_key text unique,
@@ -805,14 +825,22 @@ create table if not exists public.marketing_jobs (
   updated_at timestamptz not null default now(),
   constraint chk_marketing_jobs_attempt_bounds check (attempt_count <= max_attempts),
   constraint chk_marketing_jobs_running_lock check (
-    status <> 'running' or (locked_until is not null and lock_token is not null)
+    (status = 'running' and locked_until is not null and lock_token is not null and worker_id is not null and started_at is not null)
+    or (status <> 'running' and locked_until is null and lock_token is null and worker_id is null)
+  ),
+  constraint chk_marketing_jobs_completed_timestamps check (
+    (status not in ('succeeded', 'dead_letter', 'cancelled') or finished_at is not null)
+    and (started_at is null or finished_at is null or finished_at >= started_at)
   )
 );
 
-create table if not exists public.marketing_job_attempts (
+create table public.marketing_job_attempts (
   id uuid primary key default gen_random_uuid(),
   job_id uuid not null references public.marketing_jobs(id) on delete cascade,
   attempt_number integer not null check (attempt_number >= 1),
+  execution_generation bigint not null default 1 check (execution_generation >= 1),
+  worker_id text not null default 'legacy',
+  lock_token text not null default '',
   status text not null check (status in ('running', 'succeeded', 'failed')),
   failure_class text check (failure_class in ('transient', 'rate_limit', 'auth', 'permanent', 'budget_cap')),
   error_message text,
@@ -822,7 +850,7 @@ create table if not exists public.marketing_job_attempts (
   unique (job_id, attempt_number)
 );
 
-create table if not exists public.marketing_ai_conversations (
+create table public.marketing_ai_conversations (
   id uuid primary key default gen_random_uuid(),
   title text not null default 'New Morgan Research',
   workflow_type text,
@@ -830,7 +858,7 @@ create table if not exists public.marketing_ai_conversations (
   updated_at timestamptz not null default now()
 );
 
-create table if not exists public.marketing_ai_messages (
+create table public.marketing_ai_messages (
   id uuid primary key default gen_random_uuid(),
   conversation_id uuid not null references public.marketing_ai_conversations(id) on delete cascade,
   role text not null check (role in ('user', 'assistant', 'system')),
@@ -842,7 +870,7 @@ create table if not exists public.marketing_ai_messages (
   created_at timestamptz not null default now()
 );
 
-create table if not exists public.marketing_reports (
+create table public.marketing_reports (
   id uuid primary key default gen_random_uuid(),
   title text not null,
   report_type text not null,
@@ -854,7 +882,7 @@ create table if not exists public.marketing_reports (
   created_at timestamptz not null default now()
 );
 
-create table if not exists public.marketing_recommendations (
+create table public.marketing_recommendations (
   id uuid primary key default gen_random_uuid(),
   opportunity_id uuid references public.marketing_opportunities(id) on delete set null,
   title text not null,
@@ -882,25 +910,25 @@ create table if not exists public.marketing_recommendations (
 -- 10. INDEXES
 -- =============================================================================
 
-create index if not exists idx_marketing_api_usage_occurred_at on public.marketing_api_usage (occurred_at desc);
-create index if not exists idx_marketing_audit_logs_created_at on public.marketing_audit_logs (created_at desc);
-create index if not exists idx_marketing_competitor_snapshots_domain_fetched on public.marketing_competitor_snapshots (domain_id, fetched_at desc);
-create index if not exists idx_marketing_competitor_changes_detected on public.marketing_competitor_changes (competitor_id, detected_at desc);
-create index if not exists idx_marketing_keyword_snapshots_kw_recorded on public.marketing_keyword_snapshots (keyword_id, recorded_at desc);
-create index if not exists idx_marketing_articles_discovered on public.marketing_articles (discovered_at desc);
-create index if not exists idx_marketing_events_start_date on public.marketing_events (start_date asc) where archived_at is null;
-create index if not exists idx_marketing_notifications_unread on public.marketing_notifications (created_at desc) where read_at is null and archived_at is null;
-create unique index if not exists idx_marketing_notifications_dedupe on public.marketing_notifications (dedupe_key) where dedupe_key is not null and archived_at is null;
-create unique index if not exists idx_marketing_opportunities_dedupe on public.marketing_opportunities (dedupe_key) where dedupe_key is not null and archived_at is null;
+create index idx_marketing_api_usage_occurred_at on public.marketing_api_usage (occurred_at desc);
+create index idx_marketing_audit_logs_created_at on public.marketing_audit_logs (created_at desc);
+create index idx_marketing_competitor_snapshots_domain_fetched on public.marketing_competitor_snapshots (domain_id, fetched_at desc);
+create index idx_marketing_competitor_changes_detected on public.marketing_competitor_changes (competitor_id, detected_at desc);
+create index idx_marketing_keyword_snapshots_kw_recorded on public.marketing_keyword_snapshots (keyword_id, recorded_at desc);
+create index idx_marketing_articles_discovered on public.marketing_articles (discovered_at desc);
+create index idx_marketing_events_start_date on public.marketing_events (start_date asc) where archived_at is null;
+create index idx_marketing_notifications_unread on public.marketing_notifications (created_at desc) where read_at is null and archived_at is null;
+create unique index idx_marketing_notifications_dedupe on public.marketing_notifications (dedupe_key) where dedupe_key is not null and archived_at is null;
+create unique index idx_marketing_opportunities_dedupe on public.marketing_opportunities (dedupe_key) where dedupe_key is not null and archived_at is null;
 create index idx_marketing_jobs_queue on public.marketing_jobs (status, priority desc, scheduled_for asc) where status in ('pending', 'queued', 'running');
 create index idx_marketing_jobs_automation on public.marketing_jobs (automation_id);
 create index idx_marketing_job_attempts_job on public.marketing_job_attempts (job_id, attempt_number);
 create unique index idx_marketing_job_attempts_one_running on public.marketing_job_attempts (job_id) where status = 'running';
 create index idx_marketing_intelligence_links_opp on public.marketing_intelligence_links (opportunity_id);
-create index if not exists idx_marketing_attribution_campaign on public.marketing_attribution_events (campaign_id, occurred_at desc);
-create index if not exists idx_marketing_campaign_snapshots_lookup on public.marketing_campaign_snapshots (campaign_id, snapshot_date desc);
-create index if not exists idx_marketing_ai_messages_conv on public.marketing_ai_messages (conversation_id, created_at asc);
-create index if not exists idx_marketing_recommendations_pending on public.marketing_recommendations (created_at desc) where owner_decision = 'pending';
+create index idx_marketing_attribution_campaign on public.marketing_attribution_events (campaign_id, occurred_at desc);
+create index idx_marketing_campaign_snapshots_lookup on public.marketing_campaign_snapshots (campaign_id, snapshot_date desc);
+create index idx_marketing_ai_messages_conv on public.marketing_ai_messages (conversation_id, created_at asc);
+create index idx_marketing_recommendations_pending on public.marketing_recommendations (created_at desc) where owner_decision = 'pending';
 
 -- =============================================================================
 -- 11. UPDATED_AT & STATE TRANSITION TRIGGERS (STRICT INITIAL INSTALL)
@@ -1031,7 +1059,7 @@ insert into public.marketing_automations (slug, name, description, cron_expressi
 on conflict (slug) do nothing;
 
 -- =============================================================================
--- 14. ATOMIC AI BUDGET RESERVATION FUNCTION (SECURITY INVOKER, STRICT PRIVILEGES)
+-- 14. AI BUDGET RESERVATION LIFECYCLE & FENCED JOB QUEUE FUNCTIONS
 -- =============================================================================
 
 create function public.marketing_reserve_ai_budget(
@@ -1042,131 +1070,451 @@ create function public.marketing_reserve_ai_budget(
   p_workflow_daily_cap_pence integer default null,
   p_is_essential boolean default false
 )
-returns table (allowed boolean, reservation_id uuid, reason text)
+returns table (allowed boolean, reservation_id uuid, expires_at timestamptz, reason text)
 language plpgsql
 security invoker
 set search_path = public
 as $$
 declare
-  v_daily_cap integer;
-  v_monthly_cap integer;
-  v_daily_spend integer;
-  v_monthly_spend integer;
-  v_workflow_spend integer;
+  v_daily_cap bigint;
+  v_monthly_cap bigint;
+  v_ttl_seconds integer;
+  v_daily_spend bigint;
+  v_monthly_spend bigint;
+  v_workflow_spend bigint;
   v_res_id uuid;
+  v_expires_at timestamptz;
   v_utc_day_start timestamptz := (date_trunc('day', now() at time zone 'utc') at time zone 'utc');
   v_utc_month_start timestamptz := (date_trunc('month', now() at time zone 'utc') at time zone 'utc');
 begin
   if p_provider_key is null or btrim(p_provider_key) = '' then
-    return query select false, null::uuid, 'Invalid provider_key.';
+    return query select false, null::uuid, null::timestamptz, 'Invalid provider_key.';
     return;
   end if;
 
   if p_feature_area is null or btrim(p_feature_area) = '' then
-    return query select false, null::uuid, 'Invalid feature_area.';
+    return query select false, null::uuid, null::timestamptz, 'Invalid feature_area.';
     return;
   end if;
 
   if p_model_name is null or btrim(p_model_name) = '' then
-    return query select false, null::uuid, 'Invalid model_name.';
+    return query select false, null::uuid, null::timestamptz, 'Invalid model_name.';
     return;
   end if;
 
   if p_estimated_cost_pence is null or p_estimated_cost_pence < 0 then
-    return query select false, null::uuid, 'Estimated cost must be a non-negative integer.';
+    return query select false, null::uuid, null::timestamptz, 'Estimated cost must be a non-negative integer.';
     return;
   end if;
 
   if p_workflow_daily_cap_pence is not null and p_workflow_daily_cap_pence < 0 then
-    return query select false, null::uuid, 'Workflow daily cap cannot be negative.';
+    return query select false, null::uuid, null::timestamptz, 'Workflow daily cap cannot be negative.';
     return;
   end if;
 
   if p_is_essential is null then
-    return query select false, null::uuid, 'p_is_essential cannot be null.';
+    return query select false, null::uuid, null::timestamptz, 'p_is_essential cannot be null.';
     return;
   end if;
 
   perform pg_advisory_xact_lock(hashtext('marketing_ai_budget'));
 
-  select ai_max_daily_spend_pence, ai_max_monthly_spend_pence
-  into v_daily_cap, v_monthly_cap
+  select ai_max_daily_spend_pence::bigint, ai_max_monthly_spend_pence::bigint, ai_reservation_ttl_seconds
+  into v_daily_cap, v_monthly_cap, v_ttl_seconds
   from public.marketing_settings
   where singleton_key = 'default';
 
   if not found then
-    return query select false, null::uuid, 'Marketing settings unavailable; failing closed.';
+    return query select false, null::uuid, null::timestamptz, 'Marketing settings unavailable; failing closed.';
     return;
   end if;
 
-  select coalesce(sum(estimated_cost_pence), 0) into v_daily_spend
+  select coalesce(sum(estimated_cost_pence), 0)::bigint into v_daily_spend
   from public.marketing_api_usage
   where reservation_status in ('reserved', 'settled')
     and occurred_at >= v_utc_day_start;
 
-  select coalesce(sum(estimated_cost_pence), 0) into v_monthly_spend
+  select coalesce(sum(estimated_cost_pence), 0)::bigint into v_monthly_spend
   from public.marketing_api_usage
   where reservation_status in ('reserved', 'settled')
     and occurred_at >= v_utc_month_start;
 
-  if v_monthly_spend + p_estimated_cost_pence > v_monthly_cap then
-    return query select false, null::uuid, 'Monthly AI spend cap reached.';
+  -- Global daily and monthly caps always apply, even for essential features
+  if v_monthly_spend + p_estimated_cost_pence::bigint > v_monthly_cap then
+    return query select false, null::uuid, null::timestamptz, 'Monthly AI spend cap reached.';
     return;
   end if;
 
-  if v_daily_spend + p_estimated_cost_pence > v_daily_cap then
-    return query select false, null::uuid, 'Daily AI spend cap reached.';
+  if v_daily_spend + p_estimated_cost_pence::bigint > v_daily_cap then
+    return query select false, null::uuid, null::timestamptz, 'Daily AI spend cap reached.';
     return;
   end if;
 
   if not p_is_essential and p_workflow_daily_cap_pence is not null then
-    select coalesce(sum(estimated_cost_pence), 0) into v_workflow_spend
+    select coalesce(sum(estimated_cost_pence), 0)::bigint into v_workflow_spend
     from public.marketing_api_usage
-    where feature_area = p_feature_area
+    where feature_area = btrim(p_feature_area)
       and reservation_status in ('reserved', 'settled')
       and occurred_at >= v_utc_day_start;
 
-    if v_workflow_spend + p_estimated_cost_pence > p_workflow_daily_cap_pence then
-      return query select false, null::uuid, 'Workflow daily budget cap reached.';
+    if v_workflow_spend + p_estimated_cost_pence::bigint > p_workflow_daily_cap_pence::bigint then
+      return query select false, null::uuid, null::timestamptz, 'Workflow daily budget cap reached.';
       return;
     end if;
   end if;
 
+  v_expires_at := now() + make_interval(secs => v_ttl_seconds);
+
   insert into public.marketing_api_usage (
     provider_key, feature_area, model_name, request_count, estimated_cost_pence,
-    reservation_status, metadata
+    reservation_status, expires_at, metadata
   ) values (
     btrim(p_provider_key), btrim(p_feature_area), btrim(p_model_name), 1, p_estimated_cost_pence,
-    'reserved', jsonb_build_object('reservation', true)
+    'reserved', v_expires_at, jsonb_build_object('reservation', true)
   )
   returning id into v_res_id;
 
-  return query select true, v_res_id, 'Reserved'::text;
+  return query select true, v_res_id, v_expires_at, 'Reserved'::text;
 end;
 $$;
 
-revoke all on function public.marketing_reserve_ai_budget(text, text, text, integer, integer, boolean) from public;
-do $$
+create function public.marketing_settle_ai_budget(
+  p_reservation_id uuid,
+  p_actual_cost_pence integer,
+  p_input_tokens integer default 0,
+  p_output_tokens integer default 0,
+  p_outcome text default 'settled'
+)
+returns table (settled boolean, reason text)
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_row public.marketing_api_usage%rowtype;
 begin
-  if exists (select 1 from pg_roles where rolname = 'anon') then
-    revoke all on function public.marketing_set_updated_at() from anon;
-    revoke all on function public.marketing_validate_job_transition() from anon;
-    revoke all on function public.marketing_reserve_ai_budget(text, text, text, integer, integer, boolean) from anon;
+  if p_reservation_id is null then
+    return query select false, 'Invalid reservation_id.';
+    return;
   end if;
-  if exists (select 1 from pg_roles where rolname = 'authenticated') then
-    revoke all on function public.marketing_set_updated_at() from authenticated;
-    revoke all on function public.marketing_validate_job_transition() from authenticated;
-    revoke all on function public.marketing_reserve_ai_budget(text, text, text, integer, integer, boolean) from authenticated;
+
+  if p_outcome is null or p_outcome not in ('settled', 'failed') then
+    return query select false, 'Outcome must be settled or failed.';
+    return;
   end if;
-  if exists (select 1 from pg_roles where rolname = 'service_role') then
-    grant execute on function public.marketing_set_updated_at() to service_role;
-    grant execute on function public.marketing_validate_job_transition() to service_role;
-    grant execute on function public.marketing_reserve_ai_budget(text, text, text, integer, integer, boolean) to service_role;
+
+  if p_actual_cost_pence is null or p_actual_cost_pence < 0 or p_input_tokens is null or p_input_tokens < 0 or p_output_tokens is null or p_output_tokens < 0 then
+    return query select false, 'Cost and token counts must be non-negative.';
+    return;
   end if;
-end $$;
+
+  perform pg_advisory_xact_lock(hashtext('marketing_ai_budget'));
+
+  select * into v_row
+  from public.marketing_api_usage
+  where id = p_reservation_id
+  for update;
+
+  if not found then
+    return query select false, 'Reservation not found.';
+    return;
+  end if;
+
+  if v_row.reservation_status <> 'reserved' then
+    return query select false, format('Reservation already finalized with status: %s', v_row.reservation_status);
+    return;
+  end if;
+
+  if v_row.expires_at is not null and v_row.expires_at < now() then
+    return query select false, 'Reservation has expired and cannot be settled normally.';
+    return;
+  end if;
+
+  if p_outcome = 'settled' then
+    update public.marketing_api_usage
+    set reservation_status = 'settled',
+        estimated_cost_pence = p_actual_cost_pence,
+        input_tokens = p_input_tokens,
+        output_tokens = p_output_tokens,
+        settled_at = now()
+    where id = p_reservation_id;
+  else
+    update public.marketing_api_usage
+    set reservation_status = 'failed',
+        estimated_cost_pence = 0,
+        input_tokens = 0,
+        output_tokens = 0,
+        settled_at = now()
+    where id = p_reservation_id;
+  end if;
+
+  return query select true, 'OK'::text;
+end;
+$$;
+
+create function public.marketing_reconcile_expired_ai_reservations(
+  p_grace_seconds integer default 60
+)
+returns table (reconciled_count integer, preserved_ambiguous_count integer)
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_reconciled integer := 0;
+  v_preserved integer := 0;
+begin
+  if p_grace_seconds is null or p_grace_seconds < 0 then
+    raise exception 'p_grace_seconds must be non-negative.';
+  end if;
+
+  perform pg_advisory_xact_lock(hashtext('marketing_ai_budget'));
+
+  -- Preserve reservations where external API call succeeded but settlement write failed
+  select count(*)::integer into v_preserved
+  from public.marketing_api_usage
+  where reservation_status = 'reserved'
+    and expires_at is not null
+    and expires_at + make_interval(secs => p_grace_seconds) <= now()
+    and coalesce((metadata->>'api_succeeded')::boolean, false) = true;
+
+  with updated as (
+    update public.marketing_api_usage
+    set reservation_status = 'expired_reconciled',
+        reconciled_at = now(),
+        reconciliation_reason = 'Expired past grace period without confirmed API success'
+    where reservation_status = 'reserved'
+      and expires_at is not null
+      and expires_at + make_interval(secs => p_grace_seconds) <= now()
+      and coalesce((metadata->>'api_succeeded')::boolean, false) = false
+    returning id
+  )
+  select count(*)::integer into v_reconciled from updated;
+
+  return query select v_reconciled, v_preserved;
+end;
+$$;
+
+create function public.marketing_claim_next_job(
+  p_worker_id text,
+  p_lease_seconds integer default 300
+)
+returns table (job_id uuid, job_type text, execution_generation bigint, attempt_number integer, lock_token text, payload jsonb)
+language plpgsql
+security invoker
+set search_path = public
+as $$
+#variable_conflict use_column
+declare
+  v_job public.marketing_jobs%rowtype;
+  v_token text := gen_random_uuid()::text;
+begin
+  if p_worker_id is null or btrim(p_worker_id) = '' then
+    raise exception 'p_worker_id cannot be blank.';
+  end if;
+  if p_lease_seconds is null or p_lease_seconds < 10 then
+    raise exception 'p_lease_seconds must be at least 10 seconds.';
+  end if;
+
+  update public.marketing_jobs
+  set status = 'running',
+      worker_id = btrim(p_worker_id),
+      lock_token = v_token,
+      locked_until = now() + make_interval(secs => p_lease_seconds),
+      execution_generation = execution_generation + 1,
+      attempt_count = attempt_count + 1,
+      started_at = coalesce(started_at, now())
+  where id = (
+    select id from public.marketing_jobs
+    where status in ('pending', 'queued')
+      and scheduled_for <= now()
+      and attempt_count < max_attempts
+      and locked_until is null
+    order by priority desc, scheduled_for asc
+    limit 1
+    for update skip locked
+  )
+  returning * into v_job;
+
+  if not found then
+    return;
+  end if;
+
+  insert into public.marketing_job_attempts (
+    job_id, attempt_number, execution_generation, worker_id, lock_token, status
+  ) values (
+    v_job.id, v_job.attempt_count, v_job.execution_generation, v_job.worker_id, v_job.lock_token, 'running'
+  );
+
+  return query select v_job.id, v_job.job_type, v_job.execution_generation, v_job.attempt_count, v_job.lock_token, v_job.payload;
+end;
+$$;
+
+create function public.marketing_complete_job(
+  p_job_id uuid,
+  p_worker_id text,
+  p_lock_token text,
+  p_execution_generation bigint,
+  p_outcome text,
+  p_failure_class text default null,
+  p_error_message text default null,
+  p_result jsonb default null,
+  p_retry_delay_seconds integer default 300
+)
+returns table (accepted boolean, new_status text, reason text)
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_job public.marketing_jobs%rowtype;
+  v_next_status text;
+begin
+  if p_outcome not in ('succeeded', 'failed') then
+    return query select false, null::text, 'Outcome must be succeeded or failed.';
+    return;
+  end if;
+
+  select * into v_job
+  from public.marketing_jobs
+  where id = p_job_id
+  for update;
+
+  if not found then
+    return query select false, null::text, 'Job not found.';
+    return;
+  end if;
+
+  -- Fencing check: worker must own current active lease
+  if v_job.status <> 'running'
+     or v_job.worker_id is distinct from btrim(p_worker_id)
+     or v_job.lock_token is distinct from p_lock_token
+     or v_job.execution_generation <> p_execution_generation
+     or v_job.locked_until < now() then
+    return query select false, v_job.status, 'Fencing check failed: stale worker, expired lease, or generation mismatch.';
+    return;
+  end if;
+
+  if p_outcome = 'succeeded' then
+    v_next_status := 'succeeded';
+    update public.marketing_jobs
+    set status = v_next_status,
+        locked_until = null,
+        lock_token = null,
+        worker_id = null,
+        result = p_result,
+        finished_at = now()
+    where id = p_job_id;
+
+    update public.marketing_job_attempts
+    set status = 'succeeded',
+        finished_at = now(),
+        duration_ms = greatest(0, (extract(epoch from (now() - started_at)) * 1000)::integer)
+    where job_id = p_job_id and attempt_number = v_job.attempt_count and status = 'running';
+  else
+    if p_failure_class in ('permanent', 'auth') or v_job.attempt_count >= v_job.max_attempts then
+      v_next_status := 'dead_letter';
+    else
+      v_next_status := 'failed';
+    end if;
+
+    update public.marketing_jobs
+    set status = v_next_status,
+        locked_until = null,
+        lock_token = null,
+        worker_id = null,
+        failure_class = p_failure_class,
+        last_error = p_error_message,
+        scheduled_for = case when v_next_status = 'failed' then now() + make_interval(secs => greatest(1, p_retry_delay_seconds)) else scheduled_for end,
+        finished_at = case when v_next_status = 'dead_letter' then now() else null end
+    where id = p_job_id;
+
+    update public.marketing_job_attempts
+    set status = 'failed',
+        failure_class = p_failure_class,
+        error_message = p_error_message,
+        finished_at = now(),
+        duration_ms = greatest(0, (extract(epoch from (now() - started_at)) * 1000)::integer)
+    where job_id = p_job_id and attempt_number = v_job.attempt_count and status = 'running';
+  end if;
+
+  return query select true, v_next_status, 'OK'::text;
+end;
+$$;
+
+create function public.marketing_recover_expired_jobs()
+returns table (recovered_count integer, dead_lettered_count integer)
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  v_rec integer := 0;
+  v_dlq integer := 0;
+  r record;
+begin
+  for r in
+    select id, attempt_count, max_attempts
+    from public.marketing_jobs
+    where status = 'running' and locked_until < now()
+    for update skip locked
+  loop
+    update public.marketing_job_attempts
+    set status = 'failed',
+        failure_class = 'transient',
+        error_message = 'Worker lease expired before completion',
+        finished_at = now()
+    where job_id = r.id and attempt_number = r.attempt_count and status = 'running';
+
+    if r.attempt_count >= r.max_attempts then
+      update public.marketing_jobs
+      set status = 'dead_letter',
+          locked_until = null,
+          lock_token = null,
+          worker_id = null,
+          failure_class = 'transient',
+          last_error = 'Worker lease expired; max attempts reached',
+          finished_at = now()
+      where id = r.id;
+      v_dlq := v_dlq + 1;
+    else
+      update public.marketing_jobs
+      set status = 'queued',
+          locked_until = null,
+          lock_token = null,
+          worker_id = null,
+          failure_class = 'transient',
+          last_error = 'Worker lease expired; queued for retry'
+      where id = r.id;
+      v_rec := v_rec + 1;
+    end if;
+  end loop;
+
+  return query select v_rec, v_dlq;
+end;
+$$;
+
+-- Strict privilege boundaries: revoke from PUBLIC, anon, authenticated; grant ONLY to service_role (fail closed)
+revoke all on function public.marketing_set_updated_at() from public, anon, authenticated;
+revoke all on function public.marketing_validate_job_transition() from public, anon, authenticated;
+revoke all on function public.marketing_reserve_ai_budget(text, text, text, integer, integer, boolean) from public, anon, authenticated;
+revoke all on function public.marketing_settle_ai_budget(uuid, integer, integer, integer, text) from public, anon, authenticated;
+revoke all on function public.marketing_reconcile_expired_ai_reservations(integer) from public, anon, authenticated;
+revoke all on function public.marketing_claim_next_job(text, integer) from public, anon, authenticated;
+revoke all on function public.marketing_complete_job(uuid, text, text, bigint, text, text, text, jsonb, integer) from public, anon, authenticated;
+revoke all on function public.marketing_recover_expired_jobs() from public, anon, authenticated;
+
+grant execute on function public.marketing_set_updated_at() to service_role;
+grant execute on function public.marketing_validate_job_transition() to service_role;
+grant execute on function public.marketing_reserve_ai_budget(text, text, text, integer, integer, boolean) to service_role;
+grant execute on function public.marketing_settle_ai_budget(uuid, integer, integer, integer, text) to service_role;
+grant execute on function public.marketing_reconcile_expired_ai_reservations(integer) to service_role;
+grant execute on function public.marketing_claim_next_job(text, integer) to service_role;
+grant execute on function public.marketing_complete_job(uuid, text, text, bigint, text, text, text, jsonb, integer) to service_role;
+grant execute on function public.marketing_recover_expired_jobs() to service_role;
 
 -- =============================================================================
--- 15. POST-CREATION VERIFICATION (TABLES, RLS, TRIGGERS, FUNCTIONS)
+-- 15. POST-CREATION VERIFICATION (TABLES, RLS, POLICIES, TRIGGERS, FUNCTIONS)
 -- =============================================================================
 
 do $$
@@ -1174,8 +1522,10 @@ declare
   tbl_count integer;
   rls_count integer;
   pol_count integer;
-  trg_count integer;
+  trg_upd_count integer;
+  trg_state_count integer;
   fn_count integer;
+  fn_rec record;
 begin
   select count(*) into tbl_count
   from pg_class c
@@ -1199,37 +1549,68 @@ begin
     and policyname = 'Admins only'
     and cmd = 'ALL'
     and permissive = 'PERMISSIVE'
+    and 'public'::name = any(roles)
     and qual = 'is_admin()'
     and with_check = 'is_admin()';
   if pol_count <> 44 then
     raise exception 'Post-check failed: expected 44 verified "Admins only" policies, found %.', pol_count;
   end if;
 
-  select count(*) into trg_count
+  select count(*) into trg_upd_count
   from pg_trigger t
   join pg_class c on c.oid = t.tgrelid
   join pg_namespace n on n.oid = c.relnamespace
   where n.nspname = 'public'
     and t.tgname like 'trg\_marketing\_%\_updated\_at' escape '\'
+    and t.tgfoid = 'public.marketing_set_updated_at()'::regprocedure
     and t.tgenabled = 'O'
     and (t.tgtype & 1) = 1
     and (t.tgtype & 2) = 2
     and (t.tgtype & 16) = 16
     and t.tgqual is null;
-  if trg_count <> 15 then
-    raise exception 'Post-check failed: expected 15 verified BEFORE UPDATE FOR EACH ROW triggers, found %.', trg_count;
+  if trg_upd_count <> 15 then
+    raise exception 'Post-check failed: expected 15 verified BEFORE UPDATE FOR EACH ROW triggers, found %.', trg_upd_count;
+  end if;
+
+  select count(*) into trg_state_count
+  from pg_trigger t
+  join pg_class c on c.oid = t.tgrelid
+  join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = 'public'
+    and c.relname = 'marketing_jobs'
+    and t.tgname = 'trg_marketing_jobs_state_transition'
+    and t.tgfoid = 'public.marketing_validate_job_transition()'::regprocedure
+    and t.tgenabled = 'O'
+    and (t.tgtype & 1) = 1
+    and (t.tgtype & 2) = 2
+    and (t.tgtype & 16) = 16;
+  if trg_state_count <> 1 then
+    raise exception 'Post-check failed: marketing_jobs state transition trigger verification failed.';
   end if;
 
   select count(*) into fn_count
   from pg_proc p
   join pg_namespace n on n.oid = p.pronamespace
   where n.nspname = 'public'
-    and p.proname in ('marketing_set_updated_at', 'marketing_validate_job_transition', 'marketing_reserve_ai_budget')
+    and p.proname like 'marketing\_%' escape '\'
     and p.prosecdef = false
     and 'search_path=public' = any(p.proconfig);
-  if fn_count <> 3 then
-    raise exception 'Post-check failed: expected 3 SECURITY INVOKER functions with search_path=public, found %.', fn_count;
+  if fn_count <> 8 then
+    raise exception 'Post-check failed: expected 8 SECURITY INVOKER functions with search_path=public, found %.', fn_count;
   end if;
+
+  for fn_rec in
+    select p.oid::regprocedure as sig
+    from pg_proc p
+    join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'public' and p.proname like 'marketing\_%' escape '\'
+  loop
+    if has_function_privilege('anon', fn_rec.sig, 'EXECUTE')
+       or has_function_privilege('authenticated', fn_rec.sig, 'EXECUTE')
+       or not has_function_privilege('service_role', fn_rec.sig, 'EXECUTE') then
+      raise exception 'Post-check failed: unexpected EXECUTE privileges on %', fn_rec.sig;
+    end if;
+  end loop;
 end $$;
 
 commit;
