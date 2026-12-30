@@ -16,7 +16,13 @@
 -- 0. PREFLIGHT SAFETY CHECKS
 -- -----------------------------------------------------------------------------
 do $$
+declare
+  existing_marketing_count integer;
+  expected_core_cols integer;
+  fn_rettype text;
+  fn_prosecdef boolean;
 begin
+  -- Verify existing Avorria operational table
   if not exists (
     select 1 from information_schema.tables
     where table_schema = 'public' and table_name = 'control_records'
@@ -24,27 +30,65 @@ begin
     raise exception 'Preflight failed: expected Avorria table public.control_records does not exist.';
   end if;
 
+  -- Verify exact zero-argument signature and boolean return type of public.is_admin()
   if not exists (
     select 1 from pg_proc p
     join pg_namespace n on n.oid = p.pronamespace
-    where n.nspname = 'public' and p.proname = 'is_admin'
+    where n.nspname = 'public'
+      and p.proname = 'is_admin'
+      and p.pronargs = 0
+      and pg_catalog.format_type(p.prorettype, null) = 'boolean'
   ) then
-    raise exception 'Preflight failed: expected helper function public.is_admin() does not exist.';
+    raise exception 'Preflight failed: expected zero-argument boolean function public.is_admin() does not exist.';
+  end if;
+
+  -- Reject partial or incompatible pre-existing marketing_* tables
+  select count(*) into existing_marketing_count
+  from information_schema.tables
+  where table_schema = 'public' and table_name like 'marketing_%';
+
+  if existing_marketing_count > 0 and existing_marketing_count <> 44 then
+    raise exception 'Preflight failed: found % pre-existing marketing_* tables (expected 0 or 44). Aborting to prevent partial/incompatible schema.', existing_marketing_count;
+  end if;
+
+  if existing_marketing_count = 44 then
+    select count(*) into expected_core_cols
+    from information_schema.columns
+    where table_schema = 'public'
+      and (
+        (table_name = 'marketing_settings' and column_name = 'opportunity_scoring_weights')
+        or (table_name = 'marketing_jobs' and column_name = 'lock_token')
+        or (table_name = 'marketing_opportunities' and column_name = 'priority_band')
+      );
+    if expected_core_cols <> 3 then
+      raise exception 'Preflight failed: pre-existing marketing_* tables do not match expected hardened schema.';
+    end if;
+  end if;
+
+  -- Verify marketing_set_updated_at() if it already exists
+  select pg_catalog.format_type(p.prorettype, null), p.prosecdef
+  into fn_rettype, fn_prosecdef
+  from pg_proc p
+  join pg_namespace n on n.oid = p.pronamespace
+  where n.nspname = 'public' and p.proname = 'marketing_set_updated_at' and p.pronargs = 0;
+
+  if found and (fn_rettype <> 'trigger' or fn_prosecdef = true) then
+    raise exception 'Preflight failed: existing public.marketing_set_updated_at() has incompatible signature or security mode.';
   end if;
 end $$;
 
--- Create shared updated_at trigger function ONLY if it does not already exist
+-- Create shared updated_at trigger function ONLY if it does not already exist (SECURITY INVOKER)
 do $$
 begin
   if not exists (
     select 1 from pg_proc p
     join pg_namespace n on n.oid = p.pronamespace
-    where n.nspname = 'public' and p.proname = 'marketing_set_updated_at'
+    where n.nspname = 'public' and p.proname = 'marketing_set_updated_at' and p.pronargs = 0
   ) then
     create function public.marketing_set_updated_at()
     returns trigger
     language plpgsql
-    security definer
+    security invoker
     set search_path = public
     as $fn$
     begin
@@ -828,6 +872,16 @@ begin
         'create trigger %I before update on public.%I for each row execute function public.marketing_set_updated_at();',
         trg_name, tbl
       );
+    else
+      if not exists (
+        select 1 from pg_trigger t
+        join pg_class c on c.oid = t.tgrelid
+        join pg_namespace n on n.oid = c.relnamespace
+        where n.nspname = 'public' and c.relname = tbl and t.tgname = trg_name
+          and pg_get_triggerdef(t.oid) ilike '%marketing_set_updated_at()%'
+      ) then
+        raise exception 'Trigger % on public.% exists with unexpected definition.', trg_name, tbl;
+      end if;
     end if;
   end loop;
 end $$;
@@ -865,6 +919,14 @@ begin
         'create policy "Admins only" on public.%I for all using (public.is_admin()) with check (public.is_admin());',
         tbl
       );
+    else
+      if not exists (
+        select 1 from pg_policies
+        where schemaname = 'public' and tablename = tbl and policyname = 'Admins only'
+          and cmd = 'ALL' and qual = 'is_admin()'
+      ) then
+        raise exception 'Policy "Admins only" on public.% exists with unexpected definition.', tbl;
+      end if;
     end if;
   end loop;
 end $$;

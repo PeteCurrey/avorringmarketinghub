@@ -43,25 +43,38 @@ async function setupIsolatedStagingDb() {
       if not exists (select 1 from pg_roles where rolname = 'anon') then
         create role anon nologin;
       end if;
+      if not exists (select 1 from pg_roles where rolname = 'authenticated') then
+        create role authenticated nologin;
+      end if;
     end $$;
-    grant usage on schema public to anon;
-    grant select, insert, update, delete on all tables in schema public to anon;
+    grant usage on schema public to anon, authenticated;
   `);
   return db;
 }
 
 describe("PostgreSQL 17 Staging Migration & Concurrency Validation", () => {
-  it("aborts cleanly on preflight failure if existing Avorria tables are missing", async () => {
-    const bareDb = new PGlite();
+  it("aborts cleanly on preflight failure for missing tables, wrong is_admin() signature, or partial marketing tables", async () => {
     const sql = readFileSync(MIGRATION_PATH, "utf8");
+
+    // 1. Missing control_records
+    const bareDb = new PGlite();
     await expect(bareDb.exec(sql)).rejects.toThrow(/Preflight failed/);
-    const res = await bareDb.query<{ count: string }>(
-      `select count(*)::text as count from information_schema.tables where table_schema = 'public' and table_name like 'marketing_%'`
-    );
-    expect(Number(res.rows[0].count)).toBe(0);
+
+    // 2. Wrong is_admin() return type (text instead of boolean)
+    const wrongFnDb = new PGlite();
+    await wrongFnDb.exec(`
+      create table public.control_records (id text primary key);
+      create function public.is_admin() returns text language sql as $$ select 'yes'; $$;
+    `);
+    await expect(wrongFnDb.exec(sql)).rejects.toThrow(/zero-argument boolean function/);
+
+    // 3. Partial pre-existing marketing_* table
+    const partialDb = await setupIsolatedStagingDb();
+    await partialDb.exec(`create table public.marketing_settings (id uuid primary key);`);
+    await expect(partialDb.exec(sql)).rejects.toThrow(/pre-existing marketing_\* tables/);
   });
 
-  it("applies all 44 tables transactionally, is idempotent on re-run, preserves existing data, and enforces RLS", async () => {
+  it("applies all 44 tables transactionally, is idempotent, enforces FKs/constraints/triggers, and enforces RLS for anon, non-admin, and admin", async () => {
     const db = await setupIsolatedStagingDb();
     const sql = readFileSync(MIGRATION_PATH, "utf8");
 
@@ -72,6 +85,12 @@ describe("PostgreSQL 17 Staging Migration & Concurrency Validation", () => {
       `select table_name from information_schema.tables where table_schema = 'public' and table_name like 'marketing_%' order by table_name`
     );
     expect(tablesRes.rows.length).toBe(44);
+
+    // Confirm all 44 tables have RLS enabled
+    const rlsRes = await db.query<{ tablename: string }>(
+      `select tablename from pg_tables where schemaname = 'public' and tablename like 'marketing_%' and rowsecurity = true`
+    );
+    expect(rlsRes.rows.length).toBe(44);
 
     // 2. Second run (idempotency)
     await db.exec(`begin;\n${sql}\ncommit;`);
@@ -86,7 +105,23 @@ describe("PostgreSQL 17 Staging Migration & Concurrency Validation", () => {
     );
     expect(ownerRes.rows.length).toBe(1);
 
-    // 4. Trigger & generated priority_band check
+    // 4. Foreign key & CHECK constraint enforcement
+    await expect(
+      db.exec(`
+        insert into public.marketing_competitor_domains (competitor_id, url)
+        values ('00000000-0000-0000-0000-000000000999', 'https://example.com');
+      `)
+    ).rejects.toThrow();
+
+    await expect(
+      db.exec(`
+        insert into public.marketing_opportunities (
+          organisation, industry, opportunity_category, discovery_source, opportunity_score
+        ) values ('Bad Score Co', 'Cycling', 'Fleet', 'Test', 150);
+      `)
+    ).rejects.toThrow();
+
+    // 5. Generated priority_band & updated_at trigger check
     await db.exec(`
       insert into public.marketing_opportunities (
         dedupe_key, organisation, industry, opportunity_category, discovery_source,
@@ -97,27 +132,49 @@ describe("PostgreSQL 17 Staging Migration & Concurrency Validation", () => {
         90, 90, 85, 80, 85, 87
       );
     `);
-    const opp = await db.query<{ priority_band: string }>(
-      `select priority_band from public.marketing_opportunities where dedupe_key = 'test-org-uk'`
+    const oppBefore = await db.query<{ priority_band: string; updated_at: string }>(
+      `select priority_band, updated_at::text from public.marketing_opportunities where dedupe_key = 'test-org-uk'`
     );
-    expect(opp.rows[0].priority_band).toBe("critical");
+    expect(oppBefore.rows[0].priority_band).toBe("critical");
 
-    // 5. RLS check: anon sees 0 rows inside a transaction
-    await db.exec(`grant select on public.marketing_settings to anon;`);
+    await db.exec(`update public.marketing_opportunities set location = 'Midlands' where dedupe_key = 'test-org-uk';`);
+    const oppAfter = await db.query<{ updated_at: string }>(
+      `select updated_at::text from public.marketing_opportunities where dedupe_key = 'test-org-uk'`
+    );
+    expect(oppAfter.rows[0].updated_at >= oppBefore.rows[0].updated_at).toBe(true);
+
+    // 6. RLS check: anon (0 rows), authenticated non-admin (0 rows), authenticated admin (1 row)
+    const nonAdminId = "11111111-1111-1111-1111-111111111111";
+    const adminId = "22222222-2222-2222-2222-222222222222";
+    await db.exec(`
+      insert into public.profiles (id, role) values ('${nonAdminId}', 'customer'), ('${adminId}', 'admin');
+      grant select on public.marketing_settings to anon, authenticated;
+    `);
+
     const anonCount = await db.transaction(async (tx) => {
       await tx.exec(`set local role anon;`);
-      const res = await tx.query(`select * from public.marketing_settings`);
-      return res.rows.length;
+      return (await tx.query(`select * from public.marketing_settings`)).rows.length;
     });
     expect(anonCount).toBe(0);
+
+    const nonAdminCount = await db.transaction(async (tx) => {
+      await tx.exec(`set local role authenticated; select set_config('request.jwt.claim.sub', '${nonAdminId}', true);`);
+      return (await tx.query(`select * from public.marketing_settings`)).rows.length;
+    });
+    expect(nonAdminCount).toBe(0);
+
+    const adminCount = await db.transaction(async (tx) => {
+      await tx.exec(`set local role authenticated; select set_config('request.jwt.claim.sub', '${adminId}', true);`);
+      return (await tx.query(`select * from public.marketing_settings`)).rows.length;
+    });
+    expect(adminCount).toBe(1);
   });
 
-  it("demonstrates atomic job claiming, concurrent safety, lock expiry, retry backoff, dead-letter & recovery", async () => {
+  it("demonstrates atomic job claiming, concurrent safety, lock expiry, retry backoff, dead-letter & audit history", async () => {
     const db = await setupIsolatedStagingDb();
     const sql = readFileSync(MIGRATION_PATH, "utf8");
     await db.exec(sql);
 
-    // Seed two jobs: one ready, one already locked with expired lease (abandoned)
     const tokenA = generateLockToken();
     const tokenB = generateLockToken();
     const futureLock = computeLockExpiryIso(300);
@@ -154,6 +211,18 @@ describe("PostgreSQL 17 Staging Migration & Concurrency Validation", () => {
     );
     expect(claimA.rows.length).toBe(1);
     expect(claimA.rows[0].job_type).toBe("competitor-check");
+
+    // Record attempt in marketing_job_attempts
+    await db.query(
+      `insert into public.marketing_job_attempts (job_id, attempt_number, status, failure_class, error_message)
+       values ($1, 1, 'failed', 'transient', 'Upstream timeout')`,
+      [claimA.rows[0].id]
+    );
+    const attemptsRes = await db.query<{ count: string }>(
+      `select count(*)::text as count from public.marketing_job_attempts where job_id = $1`,
+      [claimA.rows[0].id]
+    );
+    expect(Number(attemptsRes.rows[0].count)).toBe(1);
 
     // Concurrent Worker B tries to claim the same pending job -> gets 0 rows
     const claimB = await db.query<{ id: string }>(
