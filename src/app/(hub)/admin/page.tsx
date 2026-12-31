@@ -1,236 +1,142 @@
-import { ArrowUpRight, CalendarDays, Sparkles } from "lucide-react";
 import Link from "next/link";
-import { Card, IntegrationNotice, PageHeader, StatusPill } from "@/components/ui/DeskPrimitives";
+import { Figure } from "@/components/hub/Figures";
+import { PeriodLinks } from "@/components/hub/PeriodLinks";
+import { Timeline } from "@/components/hub/Timeline";
+import { Card, PageHeader } from "@/components/ui/DeskPrimitives";
 import { requireOwner } from "@/lib/auth/owner";
-import { getCommandCentreSnapshot } from "@/lib/marketing/data";
+import { DAY_MS, showDate, showDateTime, ukDate } from "@/lib/dates";
+import { gbp } from "@/lib/gbp";
+import { countOpenEnquiries, getHubState, listAutomations, listRecords, listWatchedPages } from "@/lib/marketing/data";
+import { getPerformance, isPeriod, PERIODS } from "@/lib/marketing/performance";
+import { OPEN_OPPORTUNITY } from "@/lib/marketing/records";
+import { getTimeline } from "@/lib/marketing/timeline";
 
-function londonGreetingAndTimestamp() {
-  const now = new Date();
-  const hour = Number(
-    new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/London", hour: "numeric", hour12: false }).format(now)
-  );
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+function greeting(name: string): string {
+  const hour = Number(new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/London", hour: "numeric", hourCycle: "h23" }).format(new Date()));
   const part = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
-  const formattedDate = new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Europe/London",
-    weekday: "long",
-    day: "numeric",
-    month: "long",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(now);
-  return { greeting: `${part}, Pete`, timestamp: `${formattedDate} (UK)` };
+  return `${part}, ${name.split(" ")[0]}`;
 }
 
-export default async function CommandCentrePage({
-  searchParams,
-}: {
-  searchParams: Promise<{ range?: string }>;
-}) {
-  await requireOwner();
-  const { range = "30d" } = await searchParams;
-  const snapshot = await getCommandCentreSnapshot();
-  const { greeting, timestamp } = londonGreetingAndTimestamp();
+export default async function TodayPage({ searchParams }: { searchParams: Promise<{ range?: string }> }) {
+  const owner = await requireOwner();
+  const [{ range }, hub] = await Promise.all([searchParams, getHubState()]);
+  const period = isPeriod(range) ? range : hub.period;
 
-  const overviewStats = [
-    { label: "Active competitors", value: snapshot.kpis.activeCompetitors, href: "/competitors" },
-    { label: "Tracked keywords", value: snapshot.kpis.trackedKeywords, href: "/search" },
-    { label: "Active industry sources", value: snapshot.kpis.activeSources, href: "/industry" },
-    { label: "Upcoming cycling events", value: snapshot.kpis.upcomingEvents, href: "/industry#events" },
-    { label: "New developments (7d)", value: snapshot.kpis.newDevelopments, href: "/industry" },
-    { label: "Unread alerts", value: snapshot.kpis.unreadAlerts, href: "/intelligence" },
-    { label: "Commercial opportunities", value: snapshot.kpis.commercialOpportunities, href: "/opportunities" },
-    { label: "Active automations", value: snapshot.kpis.activeAutomations, href: "/settings?tab=automation" },
+  const [performance, openEnquiries, competitors, watched, keywords, sources, events, opportunities, automations, timeline] = await Promise.all([
+    getPerformance(PERIODS[period]),
+    countOpenEnquiries(),
+    listRecords("competitors"),
+    listWatchedPages(),
+    listRecords("keywords"),
+    listRecords("sources"),
+    listRecords("events"),
+    listRecords("opportunities"),
+    listAutomations(),
+    getTimeline(5),
+  ]);
+
+  const today = ukDate();
+  const upcoming = events.filter((e) => String(e.end_date ?? e.start_date) >= today && e.status !== "cancelled");
+  const open = opportunities.filter((o) => OPEN_OPPORTUNITY.includes(String(o.status)));
+  const overdue = open.filter((o) => typeof o.next_follow_up_date === "string" && o.next_follow_up_date <= today);
+  const failed = automations.filter((a) => a.enabled && a.last_status === "failed");
+  const soon = upcoming.filter((e) => String(e.start_date) <= ukDate(new Date(Date.now() + 14 * DAY_MS)));
+
+  const attention = [
+    hub.unreadAlerts > 0 && { text: `${plural(hub.unreadAlerts, "unread alert")}`, href: "/intelligence", action: "Read" },
+    openEnquiries > 0 && {
+      text: `${plural(openEnquiries, "enquiry hasn't", "enquiries haven't")} been answered`,
+      href: "https://www.avorria.com/admin",
+      action: "Open the main admin",
+    },
+    overdue.length > 0 && { text: `Follow up with ${overdue.map((o) => o.organisation).slice(0, 3).join(", ")}`, href: "/opportunities", action: "See" },
+    soon.length > 0 && { text: `${plural(soon.length, "event starts", "events start")} in the next two weeks`, href: "/industry#events", action: "See" },
+    ...failed.map((a) => ({ text: `"${a.name}" didn't work last time`, href: "/settings", action: "See why" })),
+  ].filter((x) => x !== false);
+
+  const watching = [
+    { label: "Competitors", value: competitors.length, href: "/competitors" },
+    { label: "Pages watched", value: watched.filter((w) => competitors.some((c) => c.id === w.competitor_id && c.monitoring_active)).length, href: "/competitors" },
+    { label: "Keywords", value: keywords.length, href: "/search" },
+    { label: "News feeds", value: sources.filter((s) => s.enabled).length, href: "/industry" },
+    { label: "Events coming up", value: upcoming.length, href: "/industry#events" },
+    { label: "Open opportunities", value: open.length, href: "/opportunities" },
   ];
-
-  const gaStatus = snapshot.integrations.find((i) => i.provider_key === "google_analytics")?.status ?? "not_configured";
-  const gscStatus = snapshot.integrations.find((i) => i.provider_key === "google_search_console")?.status ?? "not_configured";
-  const openaiStatus = snapshot.integrations.find((i) => i.provider_key === "openai")?.status ?? "not_configured";
 
   return (
     <div className="space-y-6">
-      <PageHeader
-        title={greeting}
-        subtitle={timestamp}
-        action={
-          <>
-            <Link href="/ask" className="btn btn-primary">
-              <Sparkles className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
-              Ask Morgan
-            </Link>
-            <Link href="/settings?tab=integrations" className="btn btn-outline">
-              Integrations
-            </Link>
-          </>
-        }
-      />
+      <PageHeader title={greeting(owner.name)} subtitle={showDateTime(new Date().toISOString())} />
 
-      {snapshot.migrationPending && (
-        <div className="rounded-card border border-[#c43f12]/35 bg-raised p-5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <p className="text-sm text-ink">
-                <strong>Additive marketing schema awaiting owner approval</strong>
-              </p>
-              <p className="mt-0.5 text-sm text-muted">
-                First-party Avorria operational counts are live below; marketing intelligence tables will populate once{" "}
-                <code>202612300001_marketing_intelligence_foundation.sql</code> is approved and applied.
-              </p>
-            </div>
-            <StatusPill tone="warn">Migration Pending</StatusPill>
-          </div>
+      <Card title="How we're doing" subtitle="From your main Avorria admin" action={<PeriodLinks path="/admin" current={period} />}>
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <Figure label="Bookings" now={performance.now.bookings} before={performance.before.bookings} />
+          <Figure label="Enquiries" now={performance.now.enquiries} before={performance.before.enquiries} />
+          <Figure label="Waiting list" now={performance.now.waitingList} before={performance.before.waitingList} />
+          <Figure label="Finished visits" now={performance.now.visitValuePence} before={performance.before.visitValuePence} show={gbp} />
         </div>
-      )}
+        <Link href={`/analytics?range=${period}`} className="mt-4 inline-block text-sm underline">
+          See where they came from
+        </Link>
+      </Card>
 
-      {/* A. Intelligence Overview */}
-      <Card title="Intelligence overview" subtitle="Live monitoring coverage across competitors, search, industry, and automation">
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {overviewStats.map((stat) => (
-            <Link
-              key={stat.label}
-              href={stat.href}
-              className="well flex items-center justify-between gap-3 p-4 transition-colors hover:bg-panel/70"
-            >
-              <div>
-                <p className="text-xs text-muted">{stat.label}</p>
-                <p className="font-display mt-1 text-2xl text-ink">{stat.value}</p>
-              </div>
-              <ArrowUpRight className="h-4 w-4 text-muted" strokeWidth={1.5} aria-hidden="true" />
+      <div className="grid items-start gap-6 lg:grid-cols-12">
+        <Card className="lg:col-span-7" title="Needs your attention">
+          {attention.length === 0 ? (
+            <p className="well p-4 text-sm text-muted">Nothing right now.</p>
+          ) : (
+            <ul className="grid gap-3">
+              {attention.map((a) => (
+                <li key={a.text} className="well flex items-center justify-between gap-3 p-4 text-sm">
+                  <span className="min-w-0 break-words">{a.text}</span>
+                  <Link href={a.href} className="btn btn-outline shrink-0 !min-h-10 !px-4 !text-sm">
+                    {a.action}
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
+
+        <Card className="lg:col-span-5" title="Next events" action={<Link href="/industry#events" className="text-sm underline">All events</Link>}>
+          {upcoming.length === 0 ? (
+            <p className="well p-4 text-sm text-muted">None added yet.</p>
+          ) : (
+            <ul className="grid gap-2">
+              {upcoming.slice(0, 4).map((e) => (
+                <li key={e.id} className="well flex justify-between gap-3 p-3 text-sm">
+                  <span className="min-w-0 break-words">{String(e.name)}</span>
+                  <span className="shrink-0 text-muted">{showDate(String(e.start_date))}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
+      </div>
+
+      <Card title="What you're tracking">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          {watching.map((w) => (
+            <Link key={w.label} href={w.href} className="well p-4 transition-colors hover:bg-panel/70">
+              <p className="text-sm text-muted">{w.label}</p>
+              <p className="font-display mt-1 text-2xl">{w.value}</p>
             </Link>
           ))}
         </div>
       </Card>
 
-      <div className="grid gap-6 lg:grid-cols-12">
-        {/* B. Marketing Performance */}
-        <Card
-          className="lg:col-span-7"
-          title="Marketing performance"
-          subtitle="First-party Avorria bookings combined with connected search & analytics providers"
-          action={
-            <div className="flex gap-1 rounded-full border border-line bg-panel p-1 text-xs">
-              {(["7d", "30d", "90d"] as const).map((r) => (
-                <Link
-                  key={r}
-                  href={`/admin?range=${r}`}
-                  className={`rounded-full px-2.5 py-1 ${range === r ? "bg-[#161819] text-[#f4f4f0]" : "text-muted hover:text-ink"}`}
-                >
-                  {r}
-                </Link>
-              ))}
-            </div>
-          }
-        >
-          <div className="grid gap-3 sm:grid-cols-3">
-            <div className="well p-4">
-              <p className="text-xs text-muted">First-party bookings</p>
-              <p className="font-display mt-1 text-2xl">{snapshot.firstPartyPerformance.totalBookings}</p>
-              <p className="mt-1 text-[11px] text-muted">Source: Avorria control_records</p>
-            </div>
-            <div className="well p-4">
-              <p className="text-xs text-muted">Open enquiries</p>
-              <p className="font-display mt-1 text-2xl">{snapshot.firstPartyPerformance.newEnquiries}</p>
-              <p className="mt-1 text-[11px] text-muted">Source: Avorria intake_requests</p>
-            </div>
-            <div className="well p-4">
-              <p className="text-xs text-muted">Active clients</p>
-              <p className="font-display mt-1 text-2xl">{snapshot.firstPartyPerformance.activeClients}</p>
-              <p className="mt-1 text-[11px] text-muted">Source: Avorria control_records</p>
-            </div>
-          </div>
-
-          <div className="mt-4 grid gap-3">
-            <IntegrationNotice
-              provider="Google Analytics 4 (G-9PL99SVQKN)"
-              status={gaStatus}
-              description="Connect GA4 Data API credentials in Settings to display website sessions, organic traffic, and conversion rates."
-            />
-            <IntegrationNotice
-              provider="Google Search Console"
-              status={gscStatus}
-              description="Connect Search Console to display search impressions, clicks, and average UK ranking position."
-            />
-          </div>
-        </Card>
-
-        {/* D. Needs Your Attention */}
-        <Card className="lg:col-span-5" title="Needs your attention" subtitle="Actionable items, integration health, and approvals">
-          <div className="space-y-3">
-            <div className="well flex items-start justify-between gap-3 p-4">
-              <div>
-                <p className="text-sm text-ink">
-                  <strong>External providers awaiting credentials</strong>
-                </p>
-                <p className="mt-0.5 text-xs text-muted">
-                  {snapshot.integrations.filter((i) => i.status === "not_configured").length} integrations are not yet connected.
-                </p>
-              </div>
-              <Link href="/settings?tab=integrations" className="btn btn-outline !min-h-8 !px-3 !text-xs">
-                Configure
-              </Link>
-            </div>
-
-            <div className="well flex items-start justify-between gap-3 p-4">
-              <div>
-                <p className="text-sm text-ink">
-                  <strong>Automation workflows paused by default</strong>
-                </p>
-                <p className="mt-0.5 text-xs text-muted">
-                  All 12 scheduled workflows remain paused until you enable them in Settings.
-                </p>
-              </div>
-              <Link href="/settings?tab=automation" className="btn btn-outline !min-h-8 !px-3 !text-xs">
-                Review
-              </Link>
-            </div>
-          </div>
-        </Card>
-      </div>
-
-      <div className="grid gap-6 lg:grid-cols-12">
-        {/* C. Intelligence Timeline */}
-        <Card className="lg:col-span-7" title="Intelligence timeline" subtitle="Chronological stream of competitor, industry, SEO, and opportunity events">
+      <Card title="Latest updates" action={<Link href="/intelligence" className="text-sm underline">All updates</Link>}>
+        {timeline.length === 0 ? (
           <p className="well p-4 text-sm text-muted">
-            No intelligence developments recorded yet. Add competitors in{" "}
-            <Link href="/competitors" className="underline">
-              Competitors
-            </Link>{" "}
-            or RSS/web sources in{" "}
-            <Link href="/industry" className="underline">
-              Industry Radar
-            </Link>{" "}
-            to begin collecting verified developments.
+            Nothing yet. Add <Link href="/competitors" className="underline">competitor pages</Link> or{" "}
+            <Link href="/industry" className="underline">news feeds</Link>, then switch on their automations in{" "}
+            <Link href="/settings" className="underline">Settings</Link>.
           </p>
-        </Card>
-
-        {/* E & F. Upcoming Events + Morgan's Daily Briefing */}
-        <div className="space-y-6 lg:col-span-5">
-          <Card
-            title="Morgan's daily briefing"
-            subtitle="Evidence-backed summary generated from collected intelligence"
-            action={<StatusPill tone={openaiStatus === "connected" ? "good" : "warn"}>{openaiStatus === "connected" ? "OpenAI Ready" : "OpenAI Pending"}</StatusPill>}
-          >
-            <p className="well p-4 text-sm text-muted">
-              Morgan will generate your daily briefing once the additive migration is approved and OpenAI API credentials are verified in Settings.
-            </p>
-          </Card>
-
-          <Card
-            title="Upcoming cycling events"
-            subtitle="Trade shows, MTB racing, bike parks, and demo days"
-            action={
-              <Link href="/industry#events" className="text-xs text-muted underline">
-                Calendar
-              </Link>
-            }
-          >
-            <div className="well flex items-center gap-3 p-4 text-sm text-muted">
-              <CalendarDays className="h-5 w-5 shrink-0" strokeWidth={1.5} aria-hidden="true" />
-              <span>No upcoming verified events seeded yet.</span>
-            </div>
-          </Card>
-        </div>
-      </div>
+        ) : (
+          <Timeline entries={timeline} />
+        )}
+      </Card>
     </div>
   );
 }

@@ -1,0 +1,194 @@
+"use server";
+
+import { revalidatePath } from "next/cache";
+import { nextRun } from "@/lib/automations/schedule";
+import { runNow } from "@/lib/automations/run";
+import { TASKS } from "@/lib/automations/tasks";
+import { requireOwner, type OwnerSession } from "@/lib/auth/owner";
+import { KEPT_WHEN_REMOVED, TABLE } from "@/lib/marketing/data";
+import { isPeriod } from "@/lib/marketing/performance";
+import { campaignCode, FIELDS, parseRecord, type RecordKind, type RecordValues } from "@/lib/marketing/records";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
+
+export interface ActionResult {
+  error?: string;
+  message?: string;
+}
+
+type Db = ReturnType<typeof createSupabaseAdminClient>;
+
+const isKind = (v: unknown): v is RecordKind => typeof v === "string" && Object.hasOwn(FIELDS, v);
+const isId = (v: unknown): v is string => typeof v === "string" && /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i.test(v);
+
+const NOT_SAVED = "That wasn't saved. Try again in a moment.";
+
+const DUPLICATE: Partial<Record<RecordKind, string>> = {
+  keywords: "That search phrase is already on your list for this area.",
+};
+
+/** The change itself is already saved by now, so a missing log entry is only reported to the server log. */
+async function audit(db: Db, owner: OwnerSession, action: string, type: string, id: string) {
+  const { error } = await db
+    .from("marketing_audit_logs")
+    .insert({ actor_id: owner.id, actor_name: owner.name, action, entity_type: type, entity_id: id });
+  if (error) console.error("Audit entry not saved", { action, type, message: error.message });
+}
+
+const refresh = () => revalidatePath("/", "layout");
+
+/** Makes the watched pages match the list, leaving the history of the ones that stay. */
+async function saveWatchedPages(db: Db, competitorId: string, wanted: string[]): Promise<boolean> {
+  const { data, error } = await db.from("marketing_competitor_domains").select("id, url").eq("competitor_id", competitorId);
+  if (error) return false;
+  const have = data as Array<{ id: string; url: string }>;
+  const gone = have.filter((p) => !wanted.includes(p.url)).map((p) => p.id);
+  const added = wanted.filter((url) => !have.some((p) => p.url === url));
+  if (added.length > 0) {
+    const { error: addError } = await db
+      .from("marketing_competitor_domains")
+      .insert(added.map((url) => ({ competitor_id: competitorId, url, page_type: "page" })));
+    if (addError) return false;
+  }
+  if (gone.length > 0) {
+    const { error: goneError } = await db.from("marketing_competitor_domains").delete().in("id", gone);
+    if (goneError) return false;
+  }
+  return true;
+}
+
+/** A code no other campaign has, including ones taken off the list, so links never get mixed up. */
+async function unusedCode(db: Db, name: string): Promise<string> {
+  const base = campaignCode(name);
+  for (let n = 1; n <= 50; n++) {
+    const code = n === 1 ? base : `${base}-${n}`;
+    const { data } = await db.from("marketing_campaigns").select("id").eq("utm_campaign", code).limit(1);
+    if (data?.length === 0) return code;
+  }
+  return `${base}-${Date.now()}`;
+}
+
+/** Values the form doesn't hold. */
+async function fillIn(db: Db, kind: RecordKind, id: string | null, values: RecordValues): Promise<RecordValues> {
+  if (kind === "sources") return { ...values, source_type: "rss" };
+  if (kind === "campaigns" && !id) return { ...values, utm_campaign: await unusedCode(db, String(values.name)) };
+  if (kind === "keywords") {
+    let before: number | null = null;
+    if (id) {
+      const { data } = await db.from("marketing_keywords").select("current_ranking").eq("id", id).limit(1);
+      before = (data as Array<{ current_ranking: number | null }> | null)?.[0]?.current_ranking ?? null;
+    }
+    if (values.current_ranking !== before) {
+      return { ...values, previous_ranking: before, last_checked_at: new Date().toISOString() };
+    }
+  }
+  return values;
+}
+
+export async function saveRecordAction(kind: unknown, id: unknown, form: FormData): Promise<ActionResult> {
+  const owner = await requireOwner();
+  if (!isKind(kind) || (id !== null && !isId(id))) return { error: NOT_SAVED };
+  const parsed = parseRecord(kind, form);
+  if ("error" in parsed) return parsed;
+
+  const db = createSupabaseAdminClient();
+  const { pages, ...rest } = parsed.values;
+  const values = await fillIn(db, kind, id, rest);
+  const { data, error } = id
+    ? await db.from(TABLE[kind]).update(values).eq("id", id).select("id")
+    : await db.from(TABLE[kind]).insert(values).select("id");
+  if (error) {
+    if (error.code === "23505") return { error: DUPLICATE[kind] ?? "That's already on your list." };
+    console.error("Record not saved", { kind, code: error.code, message: error.message });
+    return { error: NOT_SAVED };
+  }
+  const savedId = (data as Array<{ id: string }>)[0]?.id;
+  if (!savedId) return { error: "That's no longer on your list. Refresh the page." };
+
+  await audit(db, owner, id ? "updated" : "created", kind, savedId);
+  if (kind === "competitors" && !(await saveWatchedPages(db, savedId, pages as string[]))) {
+    refresh();
+    // A second press must edit the saved competitor, not add another, so the form closes with this message.
+    return { message: "Saved, but the pages to watch weren't. Open it again and re-save." };
+  }
+  refresh();
+  return { message: "Saved." };
+}
+
+export async function removeRecordAction(kind: unknown, id: unknown): Promise<ActionResult> {
+  const owner = await requireOwner();
+  if (!isKind(kind) || !isId(id)) return { error: "That wasn't removed. Try again in a moment." };
+  const db = createSupabaseAdminClient();
+  const table = db.from(TABLE[kind]);
+  const { error } = KEPT_WHEN_REMOVED.has(kind)
+    ? await table.update({ archived_at: new Date().toISOString() }).eq("id", id)
+    : await table.delete().eq("id", id);
+  if (error) {
+    console.error("Record not removed", { kind, code: error.code, message: error.message });
+    return { error: "That wasn't removed. Try again in a moment." };
+  }
+  await audit(db, owner, "removed", kind, id);
+  refresh();
+  return { message: "Removed." };
+}
+
+/** One alert, or all of them when no id is given. */
+export async function markReadAction(id: string | null): Promise<ActionResult> {
+  await requireOwner();
+  if (id !== null && !isId(id)) return { error: NOT_SAVED };
+  let query = createSupabaseAdminClient()
+    .from("marketing_notifications")
+    .update({ read_at: new Date().toISOString() })
+    .is("read_at", null);
+  if (id) query = query.eq("id", id);
+  const { error } = await query;
+  if (error) return { error: NOT_SAVED };
+  refresh();
+  return {};
+}
+
+export async function savePeriodAction(period: unknown): Promise<ActionResult> {
+  const owner = await requireOwner();
+  if (!isPeriod(period)) return { error: NOT_SAVED };
+  const db = createSupabaseAdminClient();
+  const { data, error } = await db
+    .from("marketing_settings")
+    .update({ default_reporting_period: period })
+    .eq("singleton_key", "default")
+    .select("id");
+  if (error || data.length === 0) return { error: NOT_SAVED };
+  await audit(db, owner, "updated", "settings", "default_reporting_period");
+  refresh();
+  return { message: "Saved." };
+}
+
+export async function switchAutomationAction(slug: unknown, on: unknown): Promise<ActionResult> {
+  const owner = await requireOwner();
+  if (typeof slug !== "string" || !Object.hasOwn(TASKS, slug) || typeof on !== "boolean") return { error: NOT_SAVED };
+  const db = createSupabaseAdminClient();
+  const { data, error } = await db.from("marketing_automations").select("cron_expression").eq("slug", slug).limit(1);
+  const row = (data as Array<{ cron_expression: string | null }> | null)?.[0];
+  if (error || !row) return { error: NOT_SAVED };
+  const { error: saveError } = await db
+    .from("marketing_automations")
+    .update({ enabled: on, next_run_at: on ? nextRun(row.cron_expression ?? "0 6 * * *").toISOString() : null })
+    .eq("slug", slug);
+  if (saveError) return { error: NOT_SAVED };
+  await audit(db, owner, on ? "switched on" : "switched off", "automation", slug);
+  refresh();
+  return { message: on ? "Switched on." : "Switched off." };
+}
+
+export async function runAutomationAction(slug: string): Promise<ActionResult> {
+  const owner = await requireOwner();
+  const db = createSupabaseAdminClient();
+  try {
+    const outcome = await runNow(db, slug);
+    await audit(db, owner, "ran", "automation", slug);
+    refresh();
+    if (!outcome.ok) return { error: outcome.message };
+    return { message: outcome.more ? `${outcome.message} There are more to do: press Run now again to carry on.` : outcome.message };
+  } catch (err) {
+    console.error("Run now failed", { slug, err });
+    return { error: "That couldn't be run. Try again in a moment." };
+  }
+}

@@ -64,35 +64,3 @@ export function StatusPill({
   }[tone];
   return <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs ${styles}`}>{children}</span>;
 }
-
-export function IntegrationNotice({
-  provider,
-  status,
-  description,
-}: {
-  provider: string;
-  status: "not_configured" | "configured_untested" | "error" | "expired" | "connected";
-  description: string;
-}) {
-  const label = {
-    not_configured: "Not connected",
-    configured_untested: "Configured (unverified)",
-    error: "Connection error",
-    expired: "Credentials expired",
-    connected: "Connected",
-  }[status];
-
-  const tone = status === "connected" ? "good" : status === "error" || status === "expired" ? "bad" : "warn";
-
-  return (
-    <div className="well flex flex-wrap items-center justify-between gap-3 p-4">
-      <div className="min-w-0">
-        <p className="text-sm text-ink">
-          <strong>{provider}</strong>
-        </p>
-        <p className="text-xs text-muted">{description}</p>
-      </div>
-      <StatusPill tone={tone}>{label}</StatusPill>
-    </div>
-  );
-}

@@ -165,7 +165,7 @@ export async function signInOwner(email: string, password: string): Promise<{ er
   const supabase = createSupabaseAdminClient();
   const { data: rows, error } = await supabase
     .from("control_records")
-    .select("id, data, version")
+    .select("id, data")
     .eq("collection", "staff");
 
   if (error || !rows) {
@@ -185,31 +185,51 @@ export async function signInOwner(email: string, password: string): Promise<{ er
   }
 
   if (!verifyPassword(password, staff.passwordHash)) {
-    const failedLogins = (staff.failedLogins ?? 0) + 1;
-    const updated: StaffRecord =
-      failedLogins >= 5
-        ? { ...staff, failedLogins: 0, lockedUntil: new Date(Date.now() + 15 * 60_000).toISOString() }
-        : { ...staff, failedLogins };
-    await supabase
-      .from("control_records")
-      .update({ data: updated, version: match.version + 1 })
-      .eq("collection", "staff")
-      .eq("id", match.id);
+    await changeStaff(match.id, (s) => {
+      const failedLogins = (s.failedLogins ?? 0) + 1;
+      return failedLogins >= 5
+        ? { ...s, failedLogins: 0, lockedUntil: new Date(Date.now() + 15 * 60_000).toISOString() }
+        : { ...s, failedLogins };
+    });
     return { error: wrong };
   }
 
-  const cleaned: StaffRecord = {
-    ...staff,
+  await changeStaff(match.id, (s) => ({
+    ...s,
     failedLogins: 0,
     lockedUntil: undefined,
     lastLoginAt: new Date().toISOString(),
-  };
-  await supabase
-    .from("control_records")
-    .update({ data: cleaned, version: match.version + 1 })
-    .eq("collection", "staff")
-    .eq("id", match.id);
+  }));
 
   await startOwnerSession(match.id, staff.sessionVersion);
   return {};
+}
+
+const MAX_TRIES = 5;
+
+/**
+ * Changes a staff record only if nobody else has since it was read, and tries again if they have.
+ * The main admin edits the same records, so a plain save here could undo a change made there.
+ */
+async function changeStaff(id: string, change: (staff: StaffRecord) => StaffRecord): Promise<void> {
+  const supabase = createSupabaseAdminClient();
+  for (let i = 0; i < MAX_TRIES; i++) {
+    const { data: row, error } = await supabase
+      .from("control_records")
+      .select("data, version")
+      .eq("collection", "staff")
+      .eq("id", id)
+      .maybeSingle();
+    if (error || !row) break;
+    const { data: saved, error: saveError } = await supabase
+      .from("control_records")
+      .update({ data: change(row.data as StaffRecord), version: row.version + 1 })
+      .eq("collection", "staff")
+      .eq("id", id)
+      .eq("version", row.version)
+      .select("id");
+    if (saveError) break;
+    if (saved.length > 0) return;
+  }
+  console.error("Sign-in details not saved to the staff record", { id });
 }

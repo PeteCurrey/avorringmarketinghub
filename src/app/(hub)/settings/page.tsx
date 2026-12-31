@@ -1,140 +1,85 @@
-import Link from "next/link";
-import { Card, IntegrationNotice, PageHeader, StatusPill } from "@/components/ui/DeskPrimitives";
+import type { Metadata } from "next";
+import { runAutomationAction, savePeriodAction, switchAutomationAction } from "@/app/(hub)/actions";
+import { ActionButton } from "@/components/hub/ActionButton";
+import { Card, PageHeader, StatusPill } from "@/components/ui/DeskPrimitives";
 import { requireOwner } from "@/lib/auth/owner";
-import { getCommandCentreSnapshot } from "@/lib/marketing/data";
+import { describeSchedule } from "@/lib/automations/schedule";
+import { TASKS } from "@/lib/automations/tasks";
+import { showDateTime } from "@/lib/dates";
+import { getHubState, listAutomations } from "@/lib/marketing/data";
+import { PERIODS, type Period } from "@/lib/marketing/performance";
 
-const TABS = [
-  { id: "general", label: "General" },
-  { id: "competitors", label: "Competitors" },
-  { id: "keywords", label: "Keywords" },
-  { id: "sources", label: "Sources" },
-  { id: "social", label: "Social" },
-  { id: "events", label: "Events" },
-  { id: "ai", label: "AI & Morgan" },
-  { id: "integrations", label: "Integrations" },
-  { id: "automation", label: "Automation" },
-  { id: "data", label: "Data Management" },
-  { id: "cost", label: "Cost Management" },
-] as const;
+export const metadata: Metadata = { title: "Settings" };
 
-export default async function SettingsPage({
-  searchParams,
-}: {
-  searchParams: Promise<{ tab?: string }>;
-}) {
+export default async function SettingsPage() {
   await requireOwner();
-  const { tab = "general" } = await searchParams;
-  const activeTab = TABS.some((t) => t.id === tab) ? tab : "general";
-  const snapshot = await getCommandCentreSnapshot();
+  const [{ period }, saved] = await Promise.all([getHubState(), listAutomations()]);
+  const automations = Object.entries(TASKS).flatMap(([slug, task]) => {
+    const row = saved.find((a) => a.slug === slug);
+    return row ? [{ task, row }] : [];
+  });
 
   return (
     <div className="space-y-6">
-      <PageHeader
-        title="Settings"
-        subtitle="Complete owner control over business geography, integrations, AI permissions, spend caps, automation, and data retention."
-      />
+      <PageHeader title="Settings" />
 
-      <nav aria-label="Settings sections" className="flex flex-wrap gap-1.5">
-        {TABS.map((t) => (
-          <Link
-            key={t.id}
-            href={`/settings?tab=${t.id}`}
-            aria-current={activeTab === t.id ? "page" : undefined}
-            className={`nav-tab ${activeTab === t.id ? "bg-ink/10 text-ink" : ""}`}
-          >
-            {t.label}
-          </Link>
-        ))}
-      </nav>
-
-      {activeTab === "general" && (
-        <Card title="General settings" subtitle="Default geography, timezone, currency, and reporting periods">
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            <div className="well p-4">
-              <p className="text-xs text-muted">Business identity</p>
-              <p className="mt-1 text-sm text-ink">Avorria Performance Engineering</p>
-            </div>
-            <div className="well p-4">
-              <p className="text-xs text-muted">Default geography</p>
-              <p className="mt-1 text-sm text-ink">United Kingdom (Initial focus: Midlands)</p>
-            </div>
-            <div className="well p-4">
-              <p className="text-xs text-muted">Timezone & currency</p>
-              <p className="mt-1 text-sm text-ink">Europe/London · GBP (£)</p>
-            </div>
-          </div>
-        </Card>
-      )}
-
-      {activeTab === "integrations" && (
-        <Card
-          title="External integrations"
-          subtitle="Server-side credential status. Providers remain Not connected until authentication and a test request succeed."
-        >
-          <div className="grid gap-3 md:grid-cols-2">
-            {snapshot.integrations.map((int) => (
-              <IntegrationNotice
-                key={int.provider_key}
-                provider={int.display_name}
-                status={int.status}
-                description={int.last_error ?? `Category: ${int.category}. Configure via Cloudflare Worker secrets.`}
-              />
-            ))}
-          </div>
-        </Card>
-      )}
-
-      {activeTab === "ai" && (
-        <Card title="AI & Morgan governance" subtitle="Server-side OpenAI Responses API configuration, reasoning level, and approval gates">
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            <div className="well p-4">
-              <p className="text-xs text-muted">AI Engine</p>
-              <p className="mt-1 text-sm text-ink">OpenAI Responses API (Server-side only)</p>
-            </div>
-            <div className="well p-4">
-              <p className="text-xs text-muted">External action policy</p>
-              <p className="mt-1 text-sm text-ink">Owner approval required</p>
-            </div>
-            <div className="well p-4">
-              <p className="text-xs text-muted">Default daily / monthly cap</p>
-              <p className="mt-1 text-sm text-ink">£5.00 / day · £50.00 / month</p>
-            </div>
-          </div>
-        </Card>
-      )}
-
-      {activeTab === "cost" && (
-        <Card title="Cost management" subtitle="OpenAI token usage, API requests, and hard spend caps">
-          <div className="grid gap-4 sm:grid-cols-3">
-            <div className="well p-4">
-              <p className="text-xs text-muted">Month-to-date AI spend</p>
-              <p className="font-display mt-1 text-2xl">£{(snapshot.monthlyAiSpendPence / 100).toFixed(2)}</p>
-            </div>
-            <div className="well p-4">
-              <p className="text-xs text-muted">Monthly AI cap</p>
-              <p className="font-display mt-1 text-2xl">£{(snapshot.monthlyAiCapPence / 100).toFixed(2)}</p>
-            </div>
-            <div className="well p-4">
-              <p className="text-xs text-muted">Cap enforcement</p>
-              <div className="mt-2">
-                <StatusPill tone="good">Stops non-essential paid jobs</StatusPill>
+      <Card title="Automations" subtitle="Switch these on to have them run by themselves, or run one now.">
+        <ul className="grid gap-3">
+          {automations.map(({ task, row }) => (
+            <li key={row.slug} className="well p-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-base">{task.name}</h3>
+                <StatusPill tone={row.enabled ? "good" : "neutral"}>{row.enabled ? "On" : "Off"}</StatusPill>
               </div>
-            </div>
-          </div>
-        </Card>
-      )}
+              <p className="mt-0.5 text-sm text-muted">{task.about}</p>
+              <p className="mt-1 text-sm text-muted">
+                {[
+                  describeSchedule(row.cron_expression ?? "0 6 * * *"),
+                  row.last_run_at ? `last run ${showDateTime(row.last_run_at)}` : "never run",
+                  row.enabled && row.next_run_at && `next ${showDateTime(row.next_run_at)}`,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+              {row.last_error && (
+                <p className="mt-1 break-words text-sm text-[#5b1d0e]">
+                  {row.last_status === "failed" ? "Last run didn't work" : "Problems last time"}: {row.last_error}
+                </p>
+              )}
+              <div className="mt-3 flex flex-wrap gap-2">
+                <ActionButton
+                  action={switchAutomationAction.bind(null, row.slug, !row.enabled)}
+                  label={row.enabled ? "Switch off" : "Switch on"}
+                  busyLabel="Saving…"
+                  ariaLabel={`${row.enabled ? "Switch off" : "Switch on"}: ${task.name}`}
+                />
+                <ActionButton action={runAutomationAction.bind(null, row.slug)} label="Run now" busyLabel="Running…" ariaLabel={`Run now: ${task.name}`} />
+              </div>
+            </li>
+          ))}
+        </ul>
+      </Card>
 
-      {!["general", "integrations", "ai", "cost"].includes(activeTab) && (
-        <Card
-          title={TABS.find((t) => t.id === activeTab)?.label ?? "Settings"}
-          subtitle="Configuration management for this module"
-        >
-          <p className="well p-4 text-sm text-muted">
-            Full CRUD controls for <strong>{TABS.find((t) => t.id === activeTab)?.label}</strong> will connect to the{" "}
-            <code>marketing_*</code> tables as soon as the proposed additive migration is approved.
-          </p>
-        </Card>
-      )}
+      <Card title="Usual period" subtitle="What Today and Analytics show first">
+        <div className="flex flex-wrap gap-2">
+          {(Object.keys(PERIODS) as Period[]).map((p) =>
+            p === period ? (
+              <span key={p} className="btn btn-primary !min-h-10 !px-4 !text-sm">
+                {PERIODS[p]} days
+              </span>
+            ) : (
+              <ActionButton key={p} action={savePeriodAction.bind(null, p)} label={`${PERIODS[p]} days`} busyLabel="Saving…" />
+            )
+          )}
+        </div>
+      </Card>
+
+      <Card title="Outside accounts">
+        <p className="text-sm text-muted">
+          None are connected. Google Analytics, Search Console, social media and AI each need their own account access and some building before they can
+          show anything here, so their sections have been left out until then. Morgan is in your main Avorria admin.
+        </p>
+      </Card>
     </div>
   );
 }

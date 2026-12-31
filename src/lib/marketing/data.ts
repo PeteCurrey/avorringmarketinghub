@@ -1,147 +1,192 @@
+import { cache } from "react";
+import type { Period } from "@/lib/marketing/performance";
+import { isPeriod } from "@/lib/marketing/performance";
+import type { RecordKind } from "@/lib/marketing/records";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { isSupabaseAdminConfigured } from "@/lib/supabase/env";
 
-export interface IntegrationSummary {
-  provider_key: string;
-  display_name: string;
-  category: string;
-  status: "not_configured" | "configured_untested" | "connected" | "error" | "expired";
-  last_sync_at: string | null;
+/** Call these only after requireOwner(): they read with the service role. */
+
+export type Row = Record<string, unknown> & { id: string };
+
+export const TABLE: Record<RecordKind, string> = {
+  competitors: "marketing_competitors",
+  keywords: "marketing_keywords",
+  sources: "marketing_sources",
+  events: "marketing_events",
+  campaigns: "marketing_campaigns",
+  opportunities: "marketing_opportunities",
+};
+
+/** Taking one of these off the list keeps its row. The others are deleted. */
+export const KEPT_WHEN_REMOVED: ReadonlySet<RecordKind> = new Set(["competitors", "events", "campaigns", "opportunities"]);
+
+function read<T>({ data, error }: { data: unknown; error: { message: string } | null }): T {
+  if (error) throw new Error(`Couldn't read the marketing records: ${error.message}`);
+  return data as T;
+}
+
+const count = ({ count: n, error }: { count: number | null; error: { message: string } | null }): number => {
+  if (error) throw new Error(`Couldn't count the marketing records: ${error.message}`);
+  return n ?? 0;
+};
+
+export interface HubState {
+  ready: boolean;
+  /** The owner's usual period. */
+  period: Period;
+  unreadAlerts: number;
+}
+
+/** Whether the marketing tables exist, and what every page needs. */
+export const getHubState = cache(async (): Promise<HubState> => {
+  const notReady: HubState = { ready: false, period: "30d", unreadAlerts: 0 };
+  if (!isSupabaseAdminConfigured()) return notReady;
+  const db = createSupabaseAdminClient();
+  const [settings, unread] = await Promise.all([
+    db.from("marketing_settings").select("default_reporting_period").eq("singleton_key", "default").maybeSingle(),
+    db.from("marketing_notifications").select("id", { count: "exact", head: true }).is("read_at", null).is("archived_at", null),
+  ]);
+  if (settings.error) return notReady;
+  const saved = settings.data?.default_reporting_period;
+  return { ready: true, period: isPeriod(saved) ? saved : "30d", unreadAlerts: unread.count ?? 0 };
+});
+
+const ORDER: Record<RecordKind, string> = {
+  competitors: "name",
+  keywords: "keyword",
+  sources: "name",
+  events: "start_date",
+  campaigns: "created_at",
+  opportunities: "created_at",
+};
+
+export async function listRecords(kind: RecordKind): Promise<Row[]> {
+  let query = createSupabaseAdminClient().from(TABLE[kind]).select("*").order(ORDER[kind]);
+  if (kind !== "sources") query = query.is("archived_at", null);
+  return read<Row[]>(await query);
+}
+
+export interface WatchedPage {
+  id: string;
+  competitor_id: string;
+  url: string;
+  last_checked_at: string | null;
   last_error: string | null;
 }
 
-export interface CommandCentreSnapshot {
-  migrationPending: boolean;
-  supabaseConnected: boolean;
-  kpis: {
-    activeCompetitors: number;
-    trackedKeywords: number;
-    activeSources: number;
-    upcomingEvents: number;
-    newDevelopments: number;
-    unreadAlerts: number;
-    commercialOpportunities: number;
-    activeAutomations: number;
-  };
-  firstPartyPerformance: {
-    totalBookings: number;
-    newEnquiries: number;
-    activeClients: number;
-  };
-  integrations: IntegrationSummary[];
-  monthlyAiSpendPence: number;
-  monthlyAiCapPence: number;
+export const listWatchedPages = async (): Promise<WatchedPage[]> =>
+  read(
+    await createSupabaseAdminClient()
+      .from("marketing_competitor_domains")
+      .select("id, competitor_id, url, last_checked_at, last_error")
+      .order("url")
+  );
+
+export interface Article {
+  id: string;
+  headline: string;
+  canonical_url: string;
+  category: string;
+  published_at: string | null;
+  discovered_at: string;
+  extracted_summary: string | null;
 }
 
-const DEFAULT_INTEGRATIONS: IntegrationSummary[] = [
-  { provider_key: "openai", display_name: "OpenAI Responses API", category: "ai", status: process.env.OPENAI_API_KEY ? "configured_untested" : "not_configured", last_sync_at: null, last_error: null },
-  { provider_key: "google_analytics", display_name: "Google Analytics 4", category: "analytics", status: "not_configured", last_sync_at: null, last_error: null },
-  { provider_key: "google_search_console", display_name: "Google Search Console", category: "seo", status: "not_configured", last_sync_at: null, last_error: null },
-  { provider_key: "google_business_profile", display_name: "Google Business Profile", category: "local_seo", status: "not_configured", last_sync_at: null, last_error: null },
-  { provider_key: "semrush", display_name: "Semrush API", category: "seo", status: "not_configured", last_sync_at: null, last_error: null },
-  { provider_key: "ahrefs", display_name: "Ahrefs API", category: "seo", status: "not_configured", last_sync_at: null, last_error: null },
-  { provider_key: "meta", display_name: "Meta (Instagram & Facebook)", category: "social", status: "not_configured", last_sync_at: null, last_error: null },
-  { provider_key: "youtube", display_name: "YouTube Data API", category: "social", status: "not_configured", last_sync_at: null, last_error: null },
-  { provider_key: "resend", display_name: "Resend Email Alerts", category: "notifications", status: process.env.RESEND_API_KEY ? "configured_untested" : "not_configured", last_sync_at: null, last_error: null },
-];
+export const listArticles = async (limit: number): Promise<Article[]> =>
+  read(
+    await createSupabaseAdminClient()
+      .from("marketing_articles")
+      .select("id, headline, canonical_url, category, published_at, discovered_at, extracted_summary")
+      .order("discovered_at", { ascending: false })
+      .limit(limit)
+  );
 
-export async function getCommandCentreSnapshot(): Promise<CommandCentreSnapshot> {
-  if (!isSupabaseAdminConfigured()) {
-    return {
-      migrationPending: true,
-      supabaseConnected: false,
-      kpis: {
-        activeCompetitors: 0,
-        trackedKeywords: 0,
-        activeSources: 0,
-        upcomingEvents: 0,
-        newDevelopments: 0,
-        unreadAlerts: 0,
-        commercialOpportunities: 0,
-        activeAutomations: 0,
-      },
-      firstPartyPerformance: { totalBookings: 0, newEnquiries: 0, activeClients: 0 },
-      integrations: DEFAULT_INTEGRATIONS,
-      monthlyAiSpendPence: 0,
-      monthlyAiCapPence: 5000,
-    };
-  }
-
-  const supabase = createSupabaseAdminClient();
-
-  // Read-only counts from existing Avorria Performance tables
-  const [jobsRes, clientsRes, intakeRes] = await Promise.all([
-    supabase.from("control_records").select("id", { count: "exact", head: true }).eq("collection", "jobs"),
-    supabase.from("control_records").select("id", { count: "exact", head: true }).eq("collection", "clients"),
-    supabase.from("intake_requests").select("id", { count: "exact", head: true }).eq("kind", "enquiry").eq("status", "new"),
-  ]);
-
-  // Check if marketing_* migration has been applied
-  const settingsRes = await supabase.from("marketing_settings").select("ai_max_monthly_spend_pence").eq("singleton_key", "default").maybeSingle();
-  if (settingsRes.error) {
-    return {
-      migrationPending: true,
-      supabaseConnected: true,
-      kpis: {
-        activeCompetitors: 0,
-        trackedKeywords: 0,
-        activeSources: 0,
-        upcomingEvents: 0,
-        newDevelopments: 0,
-        unreadAlerts: 0,
-        commercialOpportunities: 0,
-        activeAutomations: 0,
-      },
-      firstPartyPerformance: {
-        totalBookings: jobsRes.count ?? 0,
-        newEnquiries: intakeRes.count ?? 0,
-        activeClients: clientsRes.count ?? 0,
-      },
-      integrations: DEFAULT_INTEGRATIONS,
-      monthlyAiSpendPence: 0,
-      monthlyAiCapPence: 5000,
-    };
-  }
-
-  const monthStart = new Date();
-  monthStart.setUTCDate(1);
-  monthStart.setUTCHours(0, 0, 0, 0);
-
-  const [compRes, kwRes, srcRes, evRes, artRes, alertRes, oppRes, autoRes, intRes, usageRes] = await Promise.all([
-    supabase.from("marketing_competitors").select("id", { count: "exact", head: true }).eq("monitoring_active", true).is("archived_at", null),
-    supabase.from("marketing_keywords").select("id", { count: "exact", head: true }).is("archived_at", null),
-    supabase.from("marketing_sources").select("id", { count: "exact", head: true }).eq("enabled", true),
-    supabase.from("marketing_events").select("id", { count: "exact", head: true }).gte("start_date", new Date().toISOString().slice(0, 10)).is("archived_at", null),
-    supabase.from("marketing_articles").select("id", { count: "exact", head: true }).gte("discovered_at", new Date(Date.now() - 7 * 86_400_000).toISOString()),
-    supabase.from("marketing_notifications").select("id", { count: "exact", head: true }).is("read_at", null).is("archived_at", null),
-    supabase.from("marketing_opportunities").select("id", { count: "exact", head: true }).is("archived_at", null),
-    supabase.from("marketing_automations").select("id", { count: "exact", head: true }).eq("enabled", true),
-    supabase.from("marketing_integrations").select("provider_key, display_name, category, status, last_sync_at, last_error").order("category"),
-    supabase.from("marketing_api_usage").select("estimated_cost_pence").gte("occurred_at", monthStart.toISOString()),
-  ]);
-
-  const monthlyAiSpendPence = (usageRes.data ?? []).reduce((sum, row) => sum + (row.estimated_cost_pence ?? 0), 0);
-
-  return {
-    migrationPending: false,
-    supabaseConnected: true,
-    kpis: {
-      activeCompetitors: compRes.count ?? 0,
-      trackedKeywords: kwRes.count ?? 0,
-      activeSources: srcRes.count ?? 0,
-      upcomingEvents: evRes.count ?? 0,
-      newDevelopments: artRes.count ?? 0,
-      unreadAlerts: alertRes.count ?? 0,
-      commercialOpportunities: oppRes.count ?? 0,
-      activeAutomations: autoRes.count ?? 0,
-    },
-    firstPartyPerformance: {
-      totalBookings: jobsRes.count ?? 0,
-      newEnquiries: intakeRes.count ?? 0,
-      activeClients: clientsRes.count ?? 0,
-    },
-    integrations: (intRes.data as IntegrationSummary[] | null) ?? DEFAULT_INTEGRATIONS,
-    monthlyAiSpendPence,
-    monthlyAiCapPence: settingsRes.data?.ai_max_monthly_spend_pence ?? 5000,
-  };
+export interface PageChange {
+  id: string;
+  competitor_id: string;
+  previous_observation: string | null;
+  new_observation: string;
+  source_url: string;
+  detected_at: string;
 }
+
+export const listChanges = async (limit: number): Promise<PageChange[]> =>
+  read(
+    await createSupabaseAdminClient()
+      .from("marketing_competitor_changes")
+      .select("id, competitor_id, previous_observation, new_observation, source_url, detected_at")
+      .order("detected_at", { ascending: false })
+      .limit(limit)
+  );
+
+export interface Report {
+  id: string;
+  title: string;
+  summary_markdown: string;
+  created_at: string;
+}
+
+export const listReports = async (limit: number): Promise<Report[]> =>
+  read(
+    await createSupabaseAdminClient()
+      .from("marketing_reports")
+      .select("id, title, summary_markdown, created_at")
+      .order("created_at", { ascending: false })
+      .limit(limit)
+  );
+
+export interface Alert {
+  id: string;
+  title: string;
+  body: string;
+  source_url: string | null;
+  created_at: string;
+}
+
+export const listUnreadAlerts = async (limit: number): Promise<Alert[]> =>
+  read(
+    await createSupabaseAdminClient()
+      .from("marketing_notifications")
+      .select("id, title, body, source_url, created_at")
+      .is("read_at", null)
+      .is("archived_at", null)
+      .order("created_at", { ascending: false })
+      .limit(limit)
+  );
+
+export interface Automation {
+  slug: string;
+  name: string;
+  cron_expression: string | null;
+  enabled: boolean;
+  last_run_at: string | null;
+  next_run_at: string | null;
+  last_status: string | null;
+  last_error: string | null;
+}
+
+export const listAutomations = async (): Promise<Automation[]> =>
+  read(
+    await createSupabaseAdminClient()
+      .from("marketing_automations")
+      .select("slug, name, cron_expression, enabled, last_run_at, next_run_at, last_status, last_error")
+      .order("name")
+  );
+
+/** Every competitor's name, including ones taken off the list, for labelling old changes. */
+export async function competitorNames(): Promise<Map<string, string>> {
+  const rows = read<Array<{ id: string; name: string }>>(
+    await createSupabaseAdminClient().from("marketing_competitors").select("id, name")
+  );
+  return new Map(rows.map((r) => [r.id, r.name]));
+}
+
+export const countOpenEnquiries = async (): Promise<number> =>
+  count(
+    await createSupabaseAdminClient()
+      .from("intake_requests")
+      .select("id", { count: "exact", head: true })
+      .eq("kind", "enquiry")
+      .eq("status", "new")
+  );

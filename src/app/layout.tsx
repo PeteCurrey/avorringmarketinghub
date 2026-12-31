@@ -11,10 +11,10 @@ const workSans = localFont({
 
 export const metadata: Metadata = {
   title: {
-    default: "Avorria Marketing Intelligence",
-    template: "%s | Avorria Marketing Intelligence",
+    default: "Avorria Marketing",
+    template: "%s | Avorria Marketing",
   },
-  description: "Private marketing intelligence, competitive research, SEO monitoring, and AI growth centre for Avorria Performance Engineering.",
+  description: "Private marketing hub for Avorria Performance.",
   robots: { index: false, follow: false },
 };
 

@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { NextResponse } from "next/server";
+import { runNextDue } from "@/lib/automations/run";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { isSupabaseAdminConfigured } from "@/lib/supabase/env";
 
@@ -21,34 +22,11 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: false, reason: "Supabase not configured" }, { status: 503 });
   }
 
-  const supabase = createSupabaseAdminClient();
-  const { data: settings, error: settingsErr } = await supabase
-    .from("marketing_settings")
-    .select("ai_max_daily_spend_pence, ai_max_monthly_spend_pence")
-    .eq("singleton_key", "default")
-    .maybeSingle();
-
-  if (settingsErr) {
-    return NextResponse.json({
-      ok: true,
-      dispatched: 0,
-      note: "Marketing foundation migration pending approval.",
-    });
+  try {
+    const outcome = await runNextDue(createSupabaseAdminClient());
+    return NextResponse.json({ ok: true, ran: outcome, checkedAt: new Date().toISOString() });
+  } catch (err) {
+    console.error("Automation dispatch failed", err);
+    return NextResponse.json({ ok: false, reason: "Automations could not be run." }, { status: 500 });
   }
-
-  const nowIso = new Date().toISOString();
-  const { data: dueJobs } = await supabase
-    .from("marketing_automations")
-    .select("id, slug, name")
-    .eq("enabled", true)
-    .or(`next_run_at.is.null,next_run_at.lte.${nowIso}`)
-    .or(`locked_until.is.null,locked_until.lt.${nowIso}`)
-    .limit(2);
-
-  return NextResponse.json({
-    ok: true,
-    dispatched: dueJobs?.length ?? 0,
-    budgetCapMonthlyPence: settings?.ai_max_monthly_spend_pence ?? 5000,
-    checkedAt: nowIso,
-  });
 }

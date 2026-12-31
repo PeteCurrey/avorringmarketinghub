@@ -19,7 +19,7 @@ export default function LoginPage() {
           </span>
         </div>
 
-        <h1 className="font-display text-2xl">Marketing Intelligence</h1>
+        <h1 className="font-display text-2xl">Marketing</h1>
         <p className="mt-1.5 text-sm text-muted">
           Sign in with your active Avorria owner account. Access is restricted to owner credentials.
         </p>
