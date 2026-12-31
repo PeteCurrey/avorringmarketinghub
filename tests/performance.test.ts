@@ -46,4 +46,25 @@ describe("Figures from the main admin's records", () => {
     expect(p.bookedVia[0]).toEqual({ label: "Website", count: 2 });
     expect(p.waitingListFrom).toEqual([{ label: "facebook", count: 1 }]);
   });
+
+  it("uses a returning customer's earlier answer, because they aren't asked twice", () => {
+    const p = summarise(
+      {
+        jobs: [
+          job("2026-06-01T09:00:00Z", { heardFrom: "club", customer: { email: "Sam@Example.test" } }),
+          job("2026-12-30T09:00:00Z", { customer: { email: "sam@example.test" } }),
+          job("2026-12-30T10:00:00Z", { customer: { email: "new@example.test" } }),
+          job("2026-12-30T11:00:00Z", {}),
+        ],
+        intake: [],
+        clients: [],
+      },
+      7,
+      now
+    );
+    expect(p.heardFrom).toEqual([
+      { label: "Didn't say", count: 2 },
+      { label: "A club, ride or event", count: 1 },
+    ]);
+  });
 });

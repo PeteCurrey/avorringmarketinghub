@@ -18,6 +18,7 @@ export interface JobData {
   /** The day of the visit. */
   date: string;
   heardFrom?: string;
+  customer?: { email?: string };
   labourPence?: number;
   callOutPence?: number;
   travelFeePence?: number;
@@ -92,6 +93,18 @@ function tally(labels: string[]): Tally[] {
   return [...counts].map(([label, count]) => ({ label, count })).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
 }
 
+const emailOf = (j: JobRow) => j.data.customer?.email?.trim().toLowerCase();
+
+/** What each customer first said, because the booking form doesn't ask them again. */
+function firstAnswers(jobs: JobRow[]): Map<string, string> {
+  const answers = new Map<string, string>();
+  for (const j of [...jobs].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at))) {
+    const email = emailOf(j);
+    if (email && j.data.heardFrom && !answers.has(email)) answers.set(email, j.data.heardFrom);
+  }
+  return answers;
+}
+
 const isWaitingList = (r: IntakeRow) => r.kind === "care_interest" && r.payload?.list === "opening";
 
 export function summarise(
@@ -127,10 +140,15 @@ export function summarise(
 
   const end = now.getTime();
   const current = window(end);
+  const answers = firstAnswers(rows.jobs);
+  const heard = (j: JobRow) => {
+    const said = j.data.heardFrom ?? answers.get(emailOf(j) ?? "");
+    return said ? (HEARD_FROM[said] ?? "Somewhere else") : "Didn't say";
+  };
   return {
     now: current.figures,
     before: window(end - days * DAY_MS).figures,
-    heardFrom: tally(current.booked.map((j) => (j.data.heardFrom ? (HEARD_FROM[j.data.heardFrom] ?? "Somewhere else") : "Didn't say"))),
+    heardFrom: tally(current.booked.map(heard)),
     bookedVia: tally(current.booked.map((j) => BOOKED_VIA[j.data.source ?? ""] ?? "Not recorded")),
     waitingListFrom: tally(current.waiting.map((r) => (typeof r.payload?.source === "string" && r.payload.source) || "Not known")),
   };
