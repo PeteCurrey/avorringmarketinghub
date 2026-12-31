@@ -1,10 +1,13 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { fetchText } from "@/lib/automations/fetch-text";
 import { parseFeed } from "@/lib/automations/feed";
+import { notify } from "@/lib/automations/notify";
 import { pageText, sha256, textChange } from "@/lib/automations/page-text";
 import { DAY_MS, showDate, ukDate } from "@/lib/dates";
 import { gbp } from "@/lib/gbp";
+import { collectGoogle } from "@/lib/google/connection";
 import { getPerformance, type PeriodFigures } from "@/lib/marketing/performance";
+import { morganTask } from "@/lib/morgan/review";
 
 export interface TaskResult {
   done: number;
@@ -25,12 +28,6 @@ const must = <T>({ data, error }: { data: T; error: { message: string } | null }
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : "Something went wrong.");
-
-/** Tells the owner once. A second alert with the same key is ignored by the database's unique index. */
-async function notify(db: SupabaseClient, alert: { title: string; body: string; category: string; dedupe_key: string; source_url?: string; action_url?: string }) {
-  const { error } = await db.from("marketing_notifications").insert(alert);
-  if (error && error.code !== "23505") throw new Error(error.message);
-}
 
 /** Cloudflare allows a limited number of requests in one go, so work is done in batches. */
 const PAGES_AT_ONCE = 5;
@@ -269,10 +266,45 @@ export interface TaskInfo {
   run: Task;
   name: string;
   about: string;
+  /** The account it can't work without. */
+  needs?: "openai" | "google";
 }
+
+export const GOOGLE_TASK = "keyword-ranking-updates";
+export const MORGAN_DAILY = "daily-morgan-briefing";
 
 /** The automations this app can really carry out. The database lists more, which need outside accounts. */
 export const TASKS: Record<string, TaskInfo> = {
+  [MORGAN_DAILY]: {
+    run: morganTask("daily"),
+    name: "Morgan's morning review",
+    about: "Morgan checks everything, tells you what matters and suggests what to do.",
+    needs: "openai",
+  },
+  "weekly-keyword-discovery": {
+    run: morganTask("keywords"),
+    name: "Morgan's search ideas",
+    about: "Morgan looks for Google searches you could win.",
+    needs: "openai",
+  },
+  "event-calendar-monitoring": {
+    run: morganTask("events"),
+    name: "Morgan's event search",
+    about: "Morgan looks for cycling events near you that aren't on your list.",
+    needs: "openai",
+  },
+  "monthly-market-opportunity": {
+    run: morganTask("business"),
+    name: "Morgan's new business search",
+    about: "Morgan looks for employers, fleets, bike parks and brands to work with.",
+    needs: "openai",
+  },
+  [GOOGLE_TASK]: {
+    run: collectGoogle,
+    name: "Collect Google figures",
+    about: "Brings in your searches and website visits, and updates your keyword positions.",
+    needs: "google",
+  },
   "competitor-website-monitoring": {
     run: checkCompetitorPages,
     name: "Watch competitor pages",

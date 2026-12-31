@@ -1,11 +1,14 @@
 import type { Metadata } from "next";
 import { Bars, Figure } from "@/components/hub/Figures";
+import { SearchCard, VisitsCard } from "@/components/hub/GoogleFigures";
 import { PeriodLinks } from "@/components/hub/PeriodLinks";
 import { Card, PageHeader } from "@/components/ui/DeskPrimitives";
 import { requireOwner } from "@/lib/auth/owner";
 import { gbp } from "@/lib/gbp";
+import { getGoogle } from "@/lib/google/connection";
 import { getHubState } from "@/lib/marketing/data";
 import { getPerformance, isPeriod, PERIODS } from "@/lib/marketing/performance";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 
 export const metadata: Metadata = { title: "Analytics" };
 
@@ -14,12 +17,13 @@ export default async function AnalyticsPage({ searchParams }: { searchParams: Pr
   const [{ range }, hub] = await Promise.all([searchParams, getHubState()]);
   const period = isPeriod(range) ? range : hub.period;
   const { now, before, heardFrom, bookedVia, waitingListFrom } = await getPerformance(PERIODS[period]);
+  const google = await getGoogle(createSupabaseAdminClient());
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Analytics"
-        subtitle="Worked out from the bookings and enquiries in your main Avorria admin."
+        subtitle="Bookings and enquiries come from your main Avorria admin."
         action={<PeriodLinks path="/analytics" current={period} />}
       />
       <Card title={`Last ${PERIODS[period]} days`}>
@@ -45,6 +49,8 @@ export default async function AnalyticsPage({ searchParams }: { searchParams: Pr
           <Bars rows={waitingListFrom} empty="Nobody joined in this period." />
         </Card>
       </div>
+      <SearchCard google={google} />
+      <VisitsCard google={google} />
     </div>
   );
 }

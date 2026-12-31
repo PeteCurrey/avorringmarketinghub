@@ -10,6 +10,7 @@ import {
   Radar,
   Search,
   Settings,
+  Sparkles,
   Swords,
   X,
   type LucideIcon,
@@ -25,6 +26,7 @@ export interface HubNavItem {
 
 const ICONS: Record<string, LucideIcon> = {
   "/admin": House,
+  "/morgan": Sparkles,
   "/intelligence": Activity,
   "/competitors": Swords,
   "/search": Search,
@@ -63,12 +65,12 @@ export function HubNav({ items }: { items: HubNavItem[] }) {
           open ? "grid" : "hidden"
         } rounded-card mt-3 gap-2 max-lg:border max-lg:border-line max-lg:bg-raised max-lg:p-4 lg:mt-0 lg:flex lg:flex-wrap lg:items-center lg:gap-1.5`}
       >
-        <ul className="grid gap-1.5 sm:max-lg:grid-cols-2 lg:flex lg:flex-wrap lg:items-center lg:justify-center lg:gap-1.5">
+        <ul className="grid gap-1.5 sm:max-lg:grid-cols-2 lg:flex lg:flex-wrap lg:items-center lg:justify-center lg:gap-1.5 lg:max-2xl:!gap-1">
           {items.map((item) => {
             const Icon = ICONS[item.href] ?? House;
             return (
               <li key={item.href}>
-                <Link href={item.href} aria-current={isHere(item) ? "page" : undefined} className="nav-pill lg:max-2xl:!px-3">
+                <Link href={item.href} aria-current={isHere(item) ? "page" : undefined} className="nav-pill lg:max-2xl:!px-2.5 lg:max-2xl:!text-[13px]">
                   <Icon className="h-4 w-4 shrink-0 lg:hidden 2xl:block" strokeWidth={1.5} aria-hidden="true" />
                   <span>{item.label}</span>
                 </Link>

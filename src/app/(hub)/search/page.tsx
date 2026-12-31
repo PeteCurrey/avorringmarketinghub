@@ -1,10 +1,13 @@
 import type { Metadata } from "next";
+import { SearchTable } from "@/components/hub/GoogleFigures";
 import { RecordList } from "@/components/hub/RecordList";
 import { Card, PageHeader } from "@/components/ui/DeskPrimitives";
 import { requireOwner } from "@/lib/auth/owner";
 import { showDate } from "@/lib/dates";
+import { getGoogle } from "@/lib/google/connection";
 import { listRecords } from "@/lib/marketing/data";
 import { baseItem, facts } from "@/lib/marketing/items";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 
 export const metadata: Metadata = { title: "Keywords" };
 
@@ -15,12 +18,17 @@ function movement(now: number | null, before: number | null): string | false {
 
 export default async function KeywordsPage() {
   await requireOwner();
-  const keywords = await listRecords("keywords");
+  const [keywords, google] = await Promise.all([listRecords("keywords"), getGoogle(createSupabaseAdminClient())]);
+  const searches = google.search.figures?.searches ?? [];
   return (
     <div className="space-y-6">
       <PageHeader
         title="Keywords"
-        subtitle="The searches you want to be found for. Positions are typed in by you, because Google isn't connected."
+        subtitle={
+          google.connected && google.search.allowed
+            ? "The searches you want to be found for. Google fills in the position when you've been shown for one."
+            : "The searches you want to be found for. Connect Google in Settings to have positions filled in for you."
+        }
       />
       <Card>
         <RecordList
@@ -43,6 +51,11 @@ export default async function KeywordsPage() {
           })}
         />
       </Card>
+      {searches.length > 0 && (
+        <Card title="What people really searched" subtitle="From Google, over 28 days">
+          <SearchTable heading="Search" rows={searches} />
+        </Card>
+      )}
     </div>
   );
 }

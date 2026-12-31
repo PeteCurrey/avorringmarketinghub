@@ -3,6 +3,7 @@
 import { Plus } from "lucide-react";
 import { useState, useTransition, type FormEvent } from "react";
 import { removeRecordAction, saveRecordAction } from "@/app/(hub)/actions";
+import { CopyButton } from "@/components/hub/CopyButton";
 import { StatusPill } from "@/components/ui/DeskPrimitives";
 import { FIELDS, type Field, type FormValues, type RecordKind } from "@/lib/marketing/records";
 
@@ -99,27 +100,6 @@ function RecordForm({ kind, item, onDone }: { kind: RecordKind; item: RecordItem
         </button>
       </div>
     </form>
-  );
-}
-
-function CopyLink({ label, url }: { label: string; url: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <button
-      type="button"
-      className="btn btn-outline !min-h-9 !px-3 !text-xs"
-      onClick={() => {
-        navigator.clipboard.writeText(url).then(
-          () => {
-            setCopied(true);
-            setTimeout(() => setCopied(false), 2000);
-          },
-          () => window.prompt("Copy this link:", url)
-        );
-      }}
-    >
-      {copied ? "Copied" : label}
-    </button>
   );
 }
 
@@ -226,7 +206,7 @@ export function RecordList({
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   <span className="text-xs text-muted">Copy a link for:</span>
                   {item.copyLinks.map((l) => (
-                    <CopyLink key={l.label} {...l} />
+                    <CopyButton key={l.label} label={l.label} text={l.url} />
                   ))}
                 </div>
               )}

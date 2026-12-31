@@ -1,19 +1,36 @@
 import type { Metadata } from "next";
 import { runAutomationAction, savePeriodAction, switchAutomationAction } from "@/app/(hub)/actions";
 import { ActionButton } from "@/components/hub/ActionButton";
+import { LinkedAccounts } from "@/components/hub/LinkedAccounts";
+import { MorganSettings } from "@/components/hub/MorganSettings";
 import { Card, PageHeader, StatusPill } from "@/components/ui/DeskPrimitives";
+import { getAiConnection, getAiSettings, getSpend, MODELS } from "@/lib/ai/openai";
 import { requireOwner } from "@/lib/auth/owner";
 import { describeSchedule } from "@/lib/automations/schedule";
 import { TASKS } from "@/lib/automations/tasks";
 import { showDateTime } from "@/lib/dates";
+import { gbp } from "@/lib/gbp";
+import { getGoogle } from "@/lib/google/connection";
 import { getHubState, listAutomations } from "@/lib/marketing/data";
 import { PERIODS, type Period } from "@/lib/marketing/performance";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 
 export const metadata: Metadata = { title: "Settings" };
 
-export default async function SettingsPage() {
+export default async function SettingsPage({ searchParams }: { searchParams: Promise<{ google?: string }> }) {
   await requireOwner();
-  const [{ period }, saved] = await Promise.all([getHubState(), listAutomations()]);
+  const db = createSupabaseAdminClient();
+  const [{ google: googleResult }, { period }, saved, google, openAi, ai, spend] = await Promise.all([
+    searchParams,
+    getHubState(),
+    listAutomations(),
+    getGoogle(db),
+    getAiConnection(db),
+    getAiSettings(db),
+    getSpend(db),
+  ]);
+  // Before the key has been checked, every model is offered.
+  const models = MODELS.filter((m) => m.id === ai.model || openAi.models.length === 0 || openAi.models.includes(m.id));
   const automations = Object.entries(TASKS).flatMap(([slug, task]) => {
     const row = saved.find((a) => a.slug === slug);
     return row ? [{ task, row }] : [];
@@ -22,6 +39,21 @@ export default async function SettingsPage() {
   return (
     <div className="space-y-6">
       <PageHeader title="Settings" />
+
+      <div id="accounts" className="scroll-mt-32">
+        <LinkedAccounts google={google} openAi={openAi} result={googleResult} />
+      </div>
+
+      <Card title="Morgan" subtitle={`About ${gbp(spend.month)} spent this month, and ${gbp(spend.today)} today.`}>
+        <MorganSettings
+          key={`${ai.model}-${ai.dailyCapPence}-${ai.monthlyCapPence}`}
+          instructions={ai.instructions}
+          model={ai.model}
+          models={models.map((m) => ({ id: m.id, label: `${m.name} (${m.about.toLowerCase()})` }))}
+          daily={(ai.dailyCapPence / 100).toFixed(2)}
+          monthly={(ai.monthlyCapPence / 100).toFixed(2)}
+        />
+      </Card>
 
       <Card title="Automations" subtitle="Switch these on to have them run by themselves, or run one now.">
         <ul className="grid gap-3">
@@ -53,7 +85,7 @@ export default async function SettingsPage() {
                   busyLabel="Saving…"
                   ariaLabel={`${row.enabled ? "Switch off" : "Switch on"}: ${task.name}`}
                 />
-                <ActionButton action={runAutomationAction.bind(null, row.slug)} label="Run now" busyLabel="Running…" ariaLabel={`Run now: ${task.name}`} />
+                <ActionButton action={runAutomationAction.bind(null, row.slug)} label="Run now" busyLabel="Running…" refreshAfter ariaLabel={`Run now: ${task.name}`} />
               </div>
             </li>
           ))}
@@ -74,12 +106,6 @@ export default async function SettingsPage() {
         </div>
       </Card>
 
-      <Card title="Outside accounts">
-        <p className="text-sm text-muted">
-          None are connected. Google Analytics, Search Console, social media and AI each need their own account access and some building before they can
-          show anything here, so their sections have been left out until then. Morgan is in your main Avorria admin.
-        </p>
-      </Card>
     </div>
   );
 }

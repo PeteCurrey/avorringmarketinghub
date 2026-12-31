@@ -6,6 +6,7 @@ import { HubNav, type HubNavItem } from "@/components/hub/HubNav";
 
 const NAV_ITEMS: HubNavItem[] = [
   { href: "/admin", label: "Today" },
+  { href: "/morgan", label: "Morgan" },
   { href: "/intelligence", label: "Updates" },
   { href: "/analytics", label: "Analytics" },
   { href: "/competitors", label: "Competitors" },

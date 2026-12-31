@@ -1,3 +1,4 @@
+import { Words } from "@/components/hub/Words";
 import { StatusPill } from "@/components/ui/DeskPrimitives";
 import { showDateTime } from "@/lib/dates";
 import type { TimelineEntry } from "@/lib/marketing/timeline";
@@ -33,7 +34,14 @@ export function Timeline({ entries, full = false }: { entries: TimelineEntry[]; 
               )}
             </details>
           ) : (
-            e.text && <p className={`mt-1 break-words text-sm text-muted ${e.kind === "Report" ? "whitespace-pre-line" : "line-clamp-3"}`}>{e.text}</p>
+            e.text &&
+            (e.kind === "Report" ? (
+              <div className="mt-1 text-sm text-muted">
+                <Words text={e.text} />
+              </div>
+            ) : (
+              <p className="mt-1 line-clamp-3 break-words text-sm text-muted">{e.text}</p>
+            ))
           )}
         </li>
       ))}

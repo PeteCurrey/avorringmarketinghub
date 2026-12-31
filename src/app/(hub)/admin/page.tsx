@@ -1,15 +1,20 @@
 import Link from "next/link";
 import { Figure } from "@/components/hub/Figures";
+import { MorganAvatar } from "@/components/hub/MorganAvatar";
 import { PeriodLinks } from "@/components/hub/PeriodLinks";
 import { Timeline } from "@/components/hub/Timeline";
+import { Words } from "@/components/hub/Words";
 import { Card, PageHeader } from "@/components/ui/DeskPrimitives";
 import { requireOwner } from "@/lib/auth/owner";
 import { DAY_MS, showDate, showDateTime, ukDate } from "@/lib/dates";
 import { gbp } from "@/lib/gbp";
-import { countOpenEnquiries, getHubState, listAutomations, listRecords, listWatchedPages } from "@/lib/marketing/data";
+import { countOpenEnquiries, getHubState, listAutomations, listRecords, listReportsOf, listWatchedPages } from "@/lib/marketing/data";
 import { getPerformance, isPeriod, PERIODS } from "@/lib/marketing/performance";
 import { OPEN_OPPORTUNITY } from "@/lib/marketing/records";
 import { getTimeline } from "@/lib/marketing/timeline";
+import { MORGAN_REPORTS } from "@/lib/morgan/review";
+import { listSuggestions } from "@/lib/morgan/suggestions";
+import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
@@ -24,7 +29,7 @@ export default async function TodayPage({ searchParams }: { searchParams: Promis
   const [{ range }, hub] = await Promise.all([searchParams, getHubState()]);
   const period = isPeriod(range) ? range : hub.period;
 
-  const [performance, openEnquiries, competitors, watched, keywords, sources, events, opportunities, automations, timeline] = await Promise.all([
+  const [performance, openEnquiries, competitors, watched, keywords, sources, events, opportunities, automations, timeline, reviews, suggestions] = await Promise.all([
     getPerformance(PERIODS[period]),
     countOpenEnquiries(),
     listRecords("competitors"),
@@ -35,6 +40,8 @@ export default async function TodayPage({ searchParams }: { searchParams: Promis
     listRecords("opportunities"),
     listAutomations(),
     getTimeline(5),
+    listReportsOf(MORGAN_REPORTS, 1),
+    listSuggestions(createSupabaseAdminClient()),
   ]);
 
   const today = ukDate();
@@ -43,6 +50,10 @@ export default async function TodayPage({ searchParams }: { searchParams: Promis
   const overdue = open.filter((o) => typeof o.next_follow_up_date === "string" && o.next_follow_up_date <= today);
   const failed = automations.filter((a) => a.enabled && a.last_status === "failed");
   const soon = upcoming.filter((e) => String(e.start_date) <= ukDate(new Date(Date.now() + 14 * DAY_MS)));
+
+  const review = reviews[0];
+  const waiting = suggestions.filter((x) => x.decision === "pending").length;
+  const todo = suggestions.filter((x) => x.decision === "approved" && !x.done).length;
 
   const attention = [
     hub.unreadAlerts > 0 && { text: `${plural(hub.unreadAlerts, "unread alert")}`, href: "/intelligence", action: "Read" },
@@ -68,6 +79,30 @@ export default async function TodayPage({ searchParams }: { searchParams: Promis
   return (
     <div className="space-y-6">
       <PageHeader title={greeting(owner.name)} subtitle={showDateTime(new Date().toISOString())} />
+
+      <Card>
+        <div className="flex flex-wrap items-start gap-4">
+          <MorganAvatar className="h-12 w-12" />
+          <div className="min-w-0 flex-1 basis-60">
+            <h2 className="font-display text-xl">Morgan</h2>
+            {review ? (
+              <>
+                <div className="mt-1">
+                  <Words text={review.summary_markdown.split("\n")[0]} />
+                </div>
+                <p className="mt-1 text-sm text-muted">
+                  {[showDateTime(review.created_at), waiting > 0 && `${plural(waiting, "suggestion")} waiting for you`, todo > 0 && `${plural(todo, "job")} on your list`].filter(Boolean).join(" · ")}
+                </p>
+              </>
+            ) : (
+              <p className="mt-1 text-muted">Your AI head of marketing. Morgan hasn&apos;t done a review yet.</p>
+            )}
+          </div>
+          <Link href="/morgan" className="btn btn-primary">
+            Open Morgan
+          </Link>
+        </div>
+      </Card>
 
       <Card title="How we're doing" subtitle="From your main Avorria admin" action={<PeriodLinks path="/admin" current={period} />}>
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">

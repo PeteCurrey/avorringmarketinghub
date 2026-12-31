@@ -136,6 +136,16 @@ export const listReports = async (limit: number): Promise<Report[]> =>
       .limit(limit)
   );
 
+export const listReportsOf = async (types: string[], limit: number): Promise<Report[]> =>
+  read(
+    await createSupabaseAdminClient()
+      .from("marketing_reports")
+      .select("id, title, summary_markdown, created_at")
+      .in("report_type", types)
+      .order("created_at", { ascending: false })
+      .limit(limit)
+  );
+
 export interface Alert {
   id: string;
   title: string;

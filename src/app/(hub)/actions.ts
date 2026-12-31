@@ -3,11 +3,16 @@
 import { revalidatePath } from "next/cache";
 import { nextRun } from "@/lib/automations/schedule";
 import { runNow } from "@/lib/automations/run";
-import { TASKS } from "@/lib/automations/tasks";
+import { GOOGLE_TASK, TASKS } from "@/lib/automations/tasks";
+import { checkKey, MODELS } from "@/lib/ai/openai";
 import { requireOwner, type OwnerSession } from "@/lib/auth/owner";
+import { choosePart, collectGoogle, disconnectGoogle, isPart, recheckGoogle } from "@/lib/google/connection";
 import { KEPT_WHEN_REMOVED, TABLE } from "@/lib/marketing/data";
 import { isPeriod } from "@/lib/marketing/performance";
 import { campaignCode, FIELDS, parseRecord, type RecordKind, type RecordValues } from "@/lib/marketing/records";
+import { startConversation } from "@/lib/morgan/chat";
+import { REJECT_REASONS } from "@/lib/morgan/labels";
+import { fromRow, recordForm } from "@/lib/morgan/suggestions";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 
 export interface ActionResult {
@@ -178,17 +183,187 @@ export async function switchAutomationAction(slug: unknown, on: unknown): Promis
   return { message: on ? "Switched on." : "Switched off." };
 }
 
+/** Doesn't redraw the page: a long job may have used up the requests Cloudflare allows, so the button does it after. */
 export async function runAutomationAction(slug: string): Promise<ActionResult> {
   const owner = await requireOwner();
   const db = createSupabaseAdminClient();
   try {
     const outcome = await runNow(db, slug);
     await audit(db, owner, "ran", "automation", slug);
-    refresh();
     if (!outcome.ok) return { error: outcome.message };
     return { message: outcome.more ? `${outcome.message} There are more to do: press Run now again to carry on.` : outcome.message };
   } catch (err) {
     console.error("Run now failed", { slug, err });
     return { error: "That couldn't be run. Try again in a moment." };
+  }
+}
+
+const GONE = "That's already been dealt with. Refresh the page.";
+
+/** Says yes. The record is made with the same form and checks as adding it by hand. */
+export async function approveSuggestionAction(id: unknown): Promise<ActionResult> {
+  const owner = await requireOwner();
+  if (!isId(id)) return { error: NOT_SAVED };
+  const db = createSupabaseAdminClient();
+  // Taken first, so a second press can't add the record twice.
+  const { data, error } = await db
+    .from("marketing_recommendations")
+    .update({ owner_decision: "approved", feedback_label: "valuable", decided_by: owner.name, decided_at: new Date().toISOString() })
+    .eq("id", id)
+    .eq("owner_decision", "pending")
+    .select("*");
+  if (error) return { error: NOT_SAVED };
+  if (data.length === 0) return { error: GONE };
+
+  const suggestion = fromRow(data[0]);
+  const record = recordForm(suggestion.kind, suggestion.details);
+  if (record) {
+    const saved = await saveRecordAction(record.recordKind, null, record.form).catch(() => ({ error: NOT_SAVED }) as ActionResult);
+    if (saved.error) {
+      await db.from("marketing_recommendations").update({ owner_decision: "pending", feedback_label: null, decided_by: null, decided_at: null }).eq("id", id);
+      return { error: saved.error };
+    }
+  }
+  await audit(db, owner, "approved", "suggestion", id);
+  refresh();
+  return { message: "Saved." };
+}
+
+export async function rejectSuggestionAction(id: unknown, reason: unknown, note: unknown): Promise<ActionResult> {
+  const owner = await requireOwner();
+  if (!isId(id) || typeof reason !== "string" || !Object.hasOwn(REJECT_REASONS, reason) || typeof note !== "string") return { error: NOT_SAVED };
+  const db = createSupabaseAdminClient();
+  const { data, error } = await db
+    .from("marketing_recommendations")
+    .update({ owner_decision: "rejected", feedback_label: reason, owner_feedback: note.trim().slice(0, 500) || null, decided_by: owner.name, decided_at: new Date().toISOString() })
+    .eq("id", id)
+    .eq("owner_decision", "pending")
+    .select("id");
+  if (error) return { error: NOT_SAVED };
+  if (data.length === 0) return { error: GONE };
+  await audit(db, owner, "turned down", "suggestion", id);
+  refresh();
+  return { message: "Saved." };
+}
+
+export async function finishSuggestionAction(id: unknown): Promise<ActionResult> {
+  const owner = await requireOwner();
+  if (!isId(id)) return { error: NOT_SAVED };
+  const db = createSupabaseAdminClient();
+  const { data, error } = await db
+    .from("marketing_recommendations")
+    .update({ feedback_label: "successfully_actioned", outcome_recorded_at: new Date().toISOString() })
+    .eq("id", id)
+    .eq("owner_decision", "approved")
+    .is("outcome_recorded_at", null)
+    .select("id");
+  if (error) return { error: NOT_SAVED };
+  if (data.length === 0) return { error: GONE };
+  await audit(db, owner, "finished", "suggestion", id);
+  refresh();
+  return { message: "Saved." };
+}
+
+export async function newChatAction(): Promise<ActionResult> {
+  await requireOwner();
+  try {
+    await startConversation(createSupabaseAdminClient());
+  } catch {
+    return { error: "A new chat couldn't be started. Try again in a moment." };
+  }
+  refresh();
+  return {};
+}
+
+/** Switches on everything Morgan does without being asked. */
+export async function startMorganAction(): Promise<ActionResult> {
+  await requireOwner();
+  for (const slug of Object.keys(TASKS).filter((s) => TASKS[s].needs === "openai")) {
+    const result = await switchAutomationAction(slug, true);
+    if (result.error) return result;
+  }
+  return { message: "Switched on." };
+}
+
+export async function checkOpenAiAction(): Promise<ActionResult> {
+  const owner = await requireOwner();
+  const db = createSupabaseAdminClient();
+  try {
+    await checkKey(db);
+  } catch (err) {
+    refresh();
+    return { error: err instanceof Error ? err.message : NOT_SAVED };
+  }
+  await audit(db, owner, "checked", "account", "openai");
+  refresh();
+  return { message: "Your OpenAI key works." };
+}
+
+export async function saveMorganAction(form: FormData): Promise<ActionResult> {
+  const owner = await requireOwner();
+  const instructions = String(form.get("instructions") ?? "").trim();
+  const model = String(form.get("model") ?? "");
+  const pounds = (name: string) => Math.round(Number(String(form.get(name) ?? "").replace(/[£,\s]/g, "") || NaN) * 100);
+  const [daily, monthly] = [pounds("daily"), pounds("monthly")];
+  if (instructions.length > 20_000) return { error: "That's too long for Morgan to keep in mind. Keep it under 20,000 characters." };
+  if (!MODELS.some((m) => m.id === model)) return { error: "Choose a model." };
+  if (![daily, monthly].every((n) => Number.isFinite(n) && n >= 0 && n <= 100_000)) return { error: "Check the spending limits. Each can be up to £1,000." };
+  const db = createSupabaseAdminClient();
+  const { data, error } = await db
+    .from("marketing_settings")
+    .update({ ai_research_instructions: instructions, ai_model: model, ai_max_daily_spend_pence: daily, ai_max_monthly_spend_pence: monthly })
+    .eq("singleton_key", "default")
+    .select("id");
+  if (error || data.length === 0) return { error: NOT_SAVED };
+  await audit(db, owner, "updated", "settings", "morgan");
+  refresh();
+  return { message: "Saved." };
+}
+
+const GOOGLE_FAILED = "That didn't work. Try again in a moment.";
+
+async function readGoogleAgain(db: Db): Promise<ActionResult> {
+  const result = await collectGoogle(db, null, new Date());
+  refresh();
+  return result.problems.length > 0 ? { error: result.problems.join(" ") } : { message: result.message };
+}
+
+export async function choosePartAction(part: unknown, id: unknown): Promise<ActionResult> {
+  const owner = await requireOwner();
+  if (!isPart(part) || typeof id !== "string") return { error: NOT_SAVED };
+  const db = createSupabaseAdminClient();
+  try {
+    if (!(await choosePart(db, part, id))) return { error: "Choose one from the list." };
+    await audit(db, owner, "chose", "account", part);
+    return await readGoogleAgain(db);
+  } catch (err) {
+    refresh();
+    return { error: err instanceof Error ? err.message : GOOGLE_FAILED };
+  }
+}
+
+export async function recheckGoogleAction(): Promise<ActionResult> {
+  await requireOwner();
+  const db = createSupabaseAdminClient();
+  try {
+    await recheckGoogle(db);
+    return await readGoogleAgain(db);
+  } catch (err) {
+    refresh();
+    return { error: err instanceof Error ? err.message : GOOGLE_FAILED };
+  }
+}
+
+export async function disconnectGoogleAction(): Promise<ActionResult> {
+  const owner = await requireOwner();
+  const db = createSupabaseAdminClient();
+  try {
+    const { cancelled } = await disconnectGoogle(db);
+    await db.from("marketing_automations").update({ enabled: false, next_run_at: null }).eq("slug", GOOGLE_TASK);
+    await audit(db, owner, "disconnected", "account", "google");
+    refresh();
+    return { message: cancelled ? "Disconnected." : "Disconnected here. Google didn't confirm it, so remove the access at myaccount.google.com/connections too." };
+  } catch {
+    return { error: GOOGLE_FAILED };
   }
 }
